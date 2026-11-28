@@ -52,7 +52,12 @@ SCREEN_PAD_PERTURBED_M = 100_000.0
 SCREEN_STEP_S = 60.0
 CHUNK = 4_096
 KEPLER_ITERATIONS = 20
-# Сетка кандидатов прототипа.
+# Двухэтапный поиск: грубая сетка по окну, затем уточнение вокруг лучших.
+COARSE_STEP_S = 900.0
+FINE_STEP_S = 60.0
+REFINE_SPOTS = 3
+FINE_FRACTIONS = tuple(i / 10 for i in range(1, 11))
+# Сетка grid_candidates (для явной передачи кандидатов).
 TIME_SAMPLES = 3
 BUDGET_FRACTIONS = (0.2, 0.5, 1.0)
 DIRECTIONS_RTN = ((0.0, 1.0, 0.0), (0.0, -1.0, 0.0))
@@ -155,6 +160,7 @@ class CandidateCheck:
     worst_name: str = ""
     worst: models.Approach | None = None
     reason: str = ""
+    stage: str = ""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -260,6 +266,42 @@ def linear_minima(relative: np.ndarray, step_s: float) -> np.ndarray:
     return distance.min(axis=-1)
 
 
+def node_minima(relative: np.ndarray, step_s: float) -> np.ndarray:
+    """Минимум дистанции около каждого узла по линейному движению.
+
+    Args:
+        relative: (..., T, 6) относительные состояния, м и м/с.
+        step_s: Шаг сетки, с.
+
+    Returns:
+        (..., T) минимум на полушаге вокруг каждого узла, м.
+    """
+    return linear_minima(relative[..., None, :], step_s)
+
+
+def _windows(times_s: np.ndarray, close: np.ndarray,
+             step_s: float) -> list[tuple[float, float]]:
+    """Объединённые окна ±шаг вокруг узлов, где оценка ближе радиуса.
+
+    Args:
+        times_s: (T,) сетка, с.
+        close: (T,) признак узла ближе радиуса.
+        step_s: Шаг сетки, с.
+
+    Returns:
+        Непересекающиеся окна (начало, конец), с.
+    """
+    first, last = float(times_s[0]), float(times_s[-1])
+    merged: list[list[float]] = []
+    for time in times_s[close]:
+        low, high = max(first, time - step_s), min(last, time + step_s)
+        if merged and low <= merged[-1][1]:
+            merged[-1][1] = high
+        else:
+            merged.append([low, high])
+    return [tuple(pair) for pair in merged]
+
+
 def rtn_components(trajectory: models.Trajectory,
                    impulse: models.Impulse) -> tuple[float, float, float]:
     """Компоненты импульса в базисе RTN по левому пределу состояния.
@@ -304,7 +346,8 @@ def grid_candidates(
 
 def screen(catalog: Catalog, tracks: np.ndarray, times_s: np.ndarray,
            radius_m: float, *, chunk: int = CHUNK,
-           ) -> tuple[list[dict[int, float]], Stats]:
+           ) -> tuple[list[dict[int, float]], Stats,
+                      list[dict[int, list[tuple[float, float]]]]]:
     """Один проход по каталогу для всех траекторий спутника.
 
     Args:
@@ -315,8 +358,9 @@ def screen(catalog: Catalog, tracks: np.ndarray, times_s: np.ndarray,
         chunk: Объектов в чанке.
 
     Returns:
-        Для каждой траектории {индекс объекта: оценка минимума, м} и
-        счётчики воронки.
+        Для каждой траектории {индекс объекта: оценка минимума, м},
+        счётчики воронки и окна времени для точного расчёта по каждой
+        паре (незамкнутая орбита — весь интервал).
     """
     step = float(times_s[1] - times_s[0])
     # Диапазон по всем узлам всех траекторий: импульс позже t = 0 меняет
@@ -330,6 +374,9 @@ def screen(catalog: Catalog, tracks: np.ndarray, times_s: np.ndarray,
     high = (np.inf if np.isnan(sat_band).any()
             else max(float(sat_band[:, 1].max()), float(heights.max())) + pad)
     flagged: list[dict[int, float]] = [{} for _ in tracks]
+    windows: list[dict[int, list[tuple[float, float]]]] = [
+        {} for _ in tracks]
+    whole = [(float(times_s[0]), float(times_s[-1]))]
     total, open_orbits, kept = len(catalog.ids), 0, 0
     for start in range(0, total, chunk):
         states = np.asarray(catalog.states[start:start + chunk],
@@ -338,8 +385,9 @@ def screen(catalog: Catalog, tracks: np.ndarray, times_s: np.ndarray,
         closed = np.isfinite(bands).all(axis=1)
         # Незамкнутые орбиты Кеплер-скрининг не покрывает: сразу в RK45.
         for local in np.flatnonzero(~closed):
-            for found in flagged:
+            for found, spans in zip(flagged, windows):
                 found[start + int(local)] = math.nan
+                spans[start + int(local)] = whole
         open_orbits += int((~closed).sum())
         mask = closed & (bands[:, 0] <= high) & (bands[:, 1] >= low)
         index = np.flatnonzero(mask)
@@ -348,15 +396,76 @@ def screen(catalog: Catalog, tracks: np.ndarray, times_s: np.ndarray,
             continue
         objects = kepler_states(states[index], times_s)
         for k, track in enumerate(tracks):
-            minima = linear_minima(objects - track[None], step)
+            nodes = node_minima(objects - track[None], step)
+            minima = nodes.min(axis=1)
             for local in np.flatnonzero(minima < radius_m):
-                flagged[k][start + int(index[local])] = float(minima[local])
+                key = start + int(index[local])
+                flagged[k][key] = float(minima[local])
+                windows[k][key] = _windows(times_s, nodes[local] < radius_m,
+                                           step)
     union = set().union(*flagged)
-    return flagged, Stats(total, open_orbits, kept, len(union), radius_m)
+    return (flagged, Stats(total, open_orbits, kept, len(union), radius_m),
+            windows)
+
+
+def two_stage_times(limits: models.ManeuverLimits,
+                    step_s: float) -> list[float]:
+    """Узлы грубой сетки по окну манёвра, включая обе границы.
+
+    Args:
+        limits: Окно манёвра.
+        step_s: Шаг грубой сетки, с.
+
+    Returns:
+        Моменты импульса, с.
+    """
+    times = np.arange(limits.t_earliest_s, limits.t_latest_s, step_s)
+    return sorted({*times.tolist(), limits.t_latest_s})
+
+
+def refine_candidates(
+    trajectory: models.Trajectory, limits: models.ManeuverLimits,
+    spots: Sequence["CandidateCheck"], *, cheaper: bool,
+) -> tuple[models.Impulse, ...]:
+    """Кандидаты второго этапа вокруг перспективных точек грубой сетки.
+
+    Время перебирается с шагом FINE_STEP_S в пределах ±половины грубого
+    шага, направление берётся у точки. Модуль: модуль точки и соседний
+    по сетке FINE_FRACTIONS — меньший, если точка допустима (ищем
+    дешевле), или больший, если нет (ищем допустимый).
+
+    Args:
+        trajectory: Траектория спутника без манёвра.
+        limits: Бюджет Δv и окно.
+        spots: Перспективные кандидаты первого этапа.
+        cheaper: True — искать дешевле, False — сильнее.
+
+    Returns:
+        Импульсы ECI без повторов.
+    """
+    levels = [limits.dv_max_mps * f for f in FINE_FRACTIONS]
+    half = COARSE_STEP_S / 2
+    result: dict[tuple[float, float, int], models.Impulse] = {}
+    for spot in spots:
+        dv = spot.impulse.dv_mps
+        if cheaper:
+            other = [v for v in levels if v < dv - 1e-9][-1:]
+        else:
+            other = [v for v in levels if v > dv + 1e-9][:1]
+        sign = 1 if spot.rtn_mps and spot.rtn_mps[1] > 0 else -1
+        offsets = np.arange(-half, half + 1e-9, FINE_STEP_S)
+        times = [t for t in (spot.impulse.t_s + offsets).tolist()
+                 if limits.t_earliest_s <= t <= limits.t_latest_s]
+        for impulse in build_rtn_candidates(
+                trajectory, times_s=times, magnitudes_mps=[dv, *other],
+                directions_rtn=[np.array((0.0, float(sign), 0.0))]):
+            key = (round(impulse.t_s, 6), round(impulse.dv_mps, 9), sign)
+            result.setdefault(key, impulse)
+    return tuple(result.values())
 
 
 # Шаги пайплайна держим в одной функции, чтобы журнал был виден целиком.
-def select_maneuver(  # pylint: disable=too-many-locals,too-many-branches
+def select_maneuver(  # pylint: disable=too-many-locals,too-many-statements
     catalog: Catalog,
     *,
     candidates: Sequence[models.Impulse] | None = None,
@@ -364,9 +473,15 @@ def select_maneuver(  # pylint: disable=too-many-locals,too-many-branches
 ) -> FleetResult:
     """Скрининг каталога и выбор манёвра без новых опасных сближений.
 
+    Без явных кандидатов поиск двухэтапный: грубая сетка по окну с шагом
+    COARSE_STEP_S, затем уточнение с шагом FINE_STEP_S вокруг REFINE_SPOTS
+    лучших точек. Лучшие — самые дешёвые допустимые; если допустимых нет,
+    то те, что ближе всего подошли к порогу. При равном Δv выбирается
+    вариант с большим запасом до ближайшего объекта.
+
     Args:
         catalog: Спутник, пороги и объекты каталога.
-        candidates: Импульсы ECI; по умолчанию сетка grid_candidates.
+        candidates: Импульсы ECI; если заданы, проверяются только они.
         chunk: Объектов в чанке скрининга.
 
     Returns:
@@ -378,9 +493,13 @@ def select_maneuver(  # pylint: disable=too-many-locals,too-many-branches
     span = (0.0, base.horizon_s)
     numerics = base.numerics
     forces = base.forces
+    limits = base.limits
     perturbed = forces.j2 or forces.drag or forces.moon or forces.sun
     radius = base.safe_distance_m + (
         SCREEN_PAD_PERTURBED_M if perturbed else SCREEN_PAD_M)
+    count = max(2, int(np.ceil(base.horizon_s / SCREEN_STEP_S)) + 1)
+    times = np.linspace(0.0, base.horizon_s, count)
+    bodies: dict[int, models.Trajectory] = {}
 
     def track(obj: models.SpaceObject,
               impulses: tuple[models.Impulse, ...] = ()) -> models.Trajectory:
@@ -396,55 +515,40 @@ def select_maneuver(  # pylint: disable=too-many-locals,too-many-branches
         return propagate(obj, base.epoch, span, forces,
                          numerics=numerics, impulses=impulses)
 
+    def precise(sats: list[models.Trajectory]
+                ) -> tuple[list[dict[int, models.ConjunctionResult]], Stats]:
+        """Скрининг и точный расчёт помеченных пар в их окнах.
+
+        Args:
+            sats: Траектории спутника.
+
+        Returns:
+            Точные результаты по каждой траектории и счётчики.
+        """
+        tracks = np.array([[sat.state_at(t) for t in times] for sat in sats])
+        _, stats, windows = screen(catalog, tracks, times, radius,
+                                   chunk=chunk)
+        out = []
+        for sat, spans in zip(sats, windows):
+            found = {}
+            for index, parts in spans.items():
+                if index not in bodies:
+                    bodies[index] = track(catalog.body(index))
+                found[index] = min(
+                    (find_closest_approach(
+                        sat, bodies[index], base.safe_distance_m, part,
+                        numerics=numerics) for part in parts),
+                    key=lambda res: res.closest.distance_m)
+            out.append(found)
+        return out, stats
+
     try:
         nominal = track(base.satellite)
+        before_all, stats = precise([nominal])
     except models.PropagationError as exc:
         return FleetResult(models.Status.PROPAGATION_FAILED, None, (), (),
                            None, message=f"Сбой распространения: {exc}")
-    if candidates is None:
-        candidates = grid_candidates(nominal, base.limits)
-    limits = base.limits
-    checks: list[CandidateCheck | None] = []
-    satellites = [nominal]
-    for impulse in candidates:
-        reason = ""
-        if not limits.t_earliest_s <= impulse.t_s <= limits.t_latest_s:
-            reason = "Время импульса вне окна манёвра"
-        elif impulse.dv_mps > limits.dv_max_mps:
-            reason = "Превышен предел Δv"
-        else:
-            try:
-                satellites.append(track(base.satellite, (impulse,)))
-            except models.PropagationError as exc:
-                reason = f"Сбой распространения: {exc}"
-        inside = 0.0 <= impulse.t_s <= base.horizon_s
-        checks.append(CandidateCheck(
-            impulse, False,
-            rtn_components(nominal, impulse) if inside else None,
-            reason=reason) if reason else None)
-
-    count = max(2, int(np.ceil(base.horizon_s / SCREEN_STEP_S)) + 1)
-    times = np.linspace(0.0, base.horizon_s, count)
-    tracks = np.array([[sat.state_at(t) for t in times] for sat in satellites])
-    flagged, stats = screen(catalog, tracks, times, radius, chunk=chunk)
-
-    bodies: dict[int, models.Trajectory] = {}
-    precise: list[dict[int, models.ConjunctionResult]] = []
-    try:
-        for sat, found in zip(satellites, flagged):
-            results = {}
-            for index in found:
-                if index not in bodies:
-                    bodies[index] = track(catalog.body(index))
-                results[index] = find_closest_approach(
-                    sat, bodies[index], base.safe_distance_m, span,
-                    numerics=numerics)
-            precise.append(results)
-    except models.PropagationError as exc:
-        return FleetResult(models.Status.PROPAGATION_FAILED, None, (), (),
-                           stats, message=f"Сбой распространения: {exc}")
-
-    before = precise[0]
+    before = before_all[0]
     threats = [i for i, res in before.items() if not res.accepted]
 
     def rows(after: dict[int, models.ConjunctionResult] | None
@@ -477,51 +581,114 @@ def select_maneuver(  # pylint: disable=too-many-locals,too-many-branches
         return FleetResult(models.Status.ALREADY_SAFE, None, (), rows(None),
                            stats)
 
-    results_by_check = {}
-    tracked = iter(precise[1:])
-    for position, check in enumerate(checks):
-        if check is not None:
-            continue
-        after = next(tracked)
-        bad = [i for i, res in after.items() if not res.accepted]
-        worst = min(after, default=None,
-                    key=lambda i, res=after: res[i].closest.distance_m)
-        if not bad:
-            reason = ""
-        elif any(i in threats for i in bad):
-            reason = "Исходная угроза не устранена"
-        else:
-            reason = "Новое сближение с соседом"
-        checks[position] = CandidateCheck(
-            candidates[position], not bad,
-            rtn_components(nominal, candidates[position]),
-            catalog.label(worst) if worst is not None else "",
-            after[worst].closest if worst is not None else None, reason)
-        results_by_check[position] = after
+    checks: list[CandidateCheck] = []
+    results: dict[int, dict[int, models.ConjunctionResult]] = {}
 
-    def cheapest(indices: Sequence[int]) -> int | None:
-        """Индекс кандидата с минимальным Δv, затем ранним временем.
+    def evaluate(batch: Sequence[models.Impulse], stage: str) -> None:
+        """Проверяет пакет кандидатов и дописывает журнал.
 
         Args:
-            indices: Индексы кандидатов.
+            batch: Импульсы ECI.
+            stage: Этап поиска для журнала.
+
+        Raises:
+            PropagationError: Сбой распространения соседа.
+        """
+        pending: list[tuple[int, models.Trajectory]] = []
+        for impulse in batch:
+            reason = ""
+            if not limits.t_earliest_s <= impulse.t_s <= limits.t_latest_s:
+                reason = "Время импульса вне окна манёвра"
+            elif impulse.dv_mps > limits.dv_max_mps:
+                reason = "Превышен предел Δv"
+            else:
+                try:
+                    pending.append((len(checks),
+                                    track(base.satellite, (impulse,))))
+                except models.PropagationError as exc:
+                    reason = f"Сбой распространения: {exc}"
+            inside = 0.0 <= impulse.t_s <= base.horizon_s
+            checks.append(CandidateCheck(
+                impulse, False,
+                rtn_components(nominal, impulse) if inside else None,
+                reason=reason, stage=stage))
+        if not pending:
+            return
+        found, _ = precise([sat for _, sat in pending])
+        for (position, _), after in zip(pending, found):
+            bad = [i for i, res in after.items() if not res.accepted]
+            worst = min(after, default=None,
+                        key=lambda i, res=after: res[i].closest.distance_m)
+            if not bad:
+                reason = ""
+            elif any(i in threats for i in bad):
+                reason = "Исходная угроза не устранена"
+            else:
+                reason = "Новое сближение с соседом"
+            checks[position] = dataclasses.replace(
+                checks[position], admissible=not bad,
+                worst_name=catalog.label(worst) if worst is not None else "",
+                worst=after[worst].closest if worst is not None else None,
+                reason=reason)
+            results[position] = after
+
+    def key(position: int) -> tuple[float, float, float]:
+        """Порядок выбора: меньший Δv, затем больший запас, затем раньше.
+
+        Args:
+            position: Индекс в журнале.
 
         Returns:
-            Индекс или None для пустого списка.
+            Ключ сортировки; Δv округлён до 1e-9 м/с.
         """
-        return min(indices, default=None, key=lambda i: (
-            candidates[i].dv_mps, candidates[i].t_s))
+        check = checks[position]
+        margin = check.worst.distance_m if check.worst else math.inf
+        return (round(check.impulse.dv_mps, 9), -margin, check.impulse.t_s)
+
+    try:
+        if candidates is not None:
+            evaluate(candidates, "заданный")
+        elif limits.dv_max_mps > 0:
+            evaluate(build_rtn_candidates(
+                nominal, times_s=two_stage_times(limits, COARSE_STEP_S),
+                magnitudes_mps=[limits.dv_max_mps * f
+                                for f in BUDGET_FRACTIONS],
+                directions_rtn=[np.array(d) for d in DIRECTIONS_RTN],
+            ), "грубая сетка")
+            safe = sorted((i for i in results if checks[i].admissible),
+                          key=key)
+            if safe:
+                spots, cheaper = safe[:REFINE_SPOTS], True
+            else:
+                spots = sorted(results, key=lambda i: -(
+                    checks[i].worst.distance_m if checks[i].worst
+                    else math.inf))[:REFINE_SPOTS]
+                cheaper = False
+            known = {(c.impulse.t_s, round(c.impulse.dv_mps, 9),
+                      c.rtn_mps[1] > 0 if c.rtn_mps else None)
+                     for c in checks}
+            extra = [imp for imp in refine_candidates(
+                nominal, limits, [checks[i] for i in spots], cheaper=cheaper)
+                if (imp.t_s, round(imp.dv_mps, 9),
+                    rtn_components(nominal, imp)[1] > 0) not in known]
+            evaluate(extra, "уточнение")
+    except models.PropagationError as exc:
+        return FleetResult(models.Status.PROPAGATION_FAILED, None, (), (),
+                           stats, message=f"Сбой распространения: {exc}")
 
     final = tuple(checks)
-    safe = cheapest([i for i in results_by_check if final[i].admissible])
-    naive = cheapest([
-        i for i, res in results_by_check.items()
-        if all(t not in res or res[t].accepted for t in threats)])
-    naive_impulse = candidates[naive] if naive is not None else None
-    if safe is None:
+    safe_best = min((i for i in results if final[i].admissible),
+                    key=key, default=None)
+    naive = min((i for i, res in results.items()
+                 if all(t not in res or res[t].accepted for t in threats)),
+                key=lambda i: (round(final[i].impulse.dv_mps, 9),
+                               final[i].impulse.t_s), default=None)
+    naive_impulse = final[naive].impulse if naive is not None else None
+    if safe_best is None:
         return FleetResult(models.Status.NO_FEASIBLE_CANDIDATE, None, names,
                            rows(None), stats, final, naive_impulse)
-    return FleetResult(models.Status.FEASIBLE, candidates[safe], names,
-                       rows(results_by_check[safe]), stats, final,
+    return FleetResult(models.Status.FEASIBLE, final[safe_best].impulse,
+                       names, rows(results[safe_best]), stats, final,
                        naive_impulse)
 
 
