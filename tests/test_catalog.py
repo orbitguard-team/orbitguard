@@ -228,3 +228,68 @@ def test_dataclass_is_frozen(dangerous_base):
     cat = _catalog(np.array([_circular(500e3)]), dangerous_base)
     with pytest.raises(dataclasses.FrozenInstanceError):
         cat.name = "y"  # type: ignore[misc]
+
+
+def test_screen_band_covers_post_impulse_samples(dangerous_base):
+    """Фильтр высот учитывает узлы после импульса, а не только t = 0."""
+    times = np.linspace(0.0, 1_800.0, 31)
+    high = _circular(800e3, 1.2)
+    track = catalog.kepler_states(high[None], times)
+    track[:, :15] = catalog.kepler_states(_circular(420e3)[None],
+                                          times[:15])
+    flagged, stats = catalog.screen(_catalog(high[None], dangerous_base),
+                                    track, times, 6_000.0)
+    assert stats.after_altitude == 1
+    assert 0 in flagged[0]
+
+
+def _crossing(state: np.ndarray, t_s: float) -> np.ndarray:
+    """Круговая орбита через положение state в t_s в другой плоскости.
+
+    Args:
+        state: Состояние спутника в момент t_s (6,).
+        t_s: Момент сближения, с.
+
+    Returns:
+        Состояние соседа на t = 0 (6,).
+    """
+    position = state[:3]
+    radius = float(np.linalg.norm(position))
+    radial = position / radius
+    normal = np.cross(position, state[3:])
+    normal /= np.linalg.norm(normal)
+    along = np.cross(normal, radial)
+    speed = math.sqrt(MU_EARTH_M3_S2 / radius)
+    velocity = speed * (math.cos(0.6) * along + math.sin(0.6) * normal)
+    return ref.kepler(np.concatenate((position, velocity)), -t_s)[0]
+
+
+def test_late_impulse_new_conjunction_rejected(dangerous_base):
+    """Регрессия из ревью #39: импульс в t = 120 с поднимает орбиту.
+
+    Сосед на поднятой орбите не должен отсеиваться фильтром высот,
+    и кандидат с новым сближением должен быть отвергнут.
+    """
+    sat0 = ref.elements_to_state(7_000e3, 0.0, 0.9, 0.3, 0.0, 0.0)
+    base = dataclasses.replace(
+        dangerous_base, horizon_s=3_300.0,
+        satellite=models.SpaceObject("sat", sat0),
+        limits=models.ManeuverLimits(50.0, 0.0, 3_000.0))
+    span = (0.0, base.horizon_s)
+    nominal = catalog.propagate(base.satellite, base.epoch, span, base.forces)
+    burn_state = nominal.state_at(120.0, side="left")
+    along = burn_state[3:] / np.linalg.norm(burn_state[3:])
+    impulse = models.Impulse(120.0, 30.0 * along)
+    after = catalog.propagate(base.satellite, base.epoch, span, base.forces,
+                              impulses=(impulse,))
+    threat = _crossing(nominal.state_at(1_800.0), 1_800.0)
+    trap = _crossing(after.state_at(3_060.0), 3_060.0)
+    assert catalog.altitude_bands_m(trap[None])[0, 0] > (
+        catalog.altitude_bands_m(sat0[None])[0, 1] + 50e3)
+    result = catalog.select_maneuver(
+        _catalog(np.array([threat, trap]), base), candidates=[impulse])
+    assert result.threats == ("Объект 0",)
+    assert result.status is models.Status.NO_FEASIBLE_CANDIDATE
+    check = result.checks[0]
+    assert check.worst_name == "Объект 1"
+    assert check.reason == "Новое сближение с соседом"

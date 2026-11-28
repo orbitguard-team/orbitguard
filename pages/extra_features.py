@@ -111,7 +111,7 @@ def show_catalog() -> None:
         "Высоты, км": f"{row.band_km[0]:,.0f}–{row.band_km[1]:,.0f}",
         "Минимум до": _fmt_m(row.before, radius),
         "Минимум после": _fmt_m(row.after, radius),
-    } for row in result.rows], hide_index=True, width="stretch")
+    } for row in result.rows], hide_index=True)
 
     rejected = [check for check in checks if not check.admissible]
     with st.expander(f"Отклонённые кандидаты: {len(rejected)}"):
@@ -120,7 +120,7 @@ def show_catalog() -> None:
             "Ближайший": check.worst_name or "—",
             "Минимум, м": _fmt_m(check.worst, radius),
             "Причина": check.reason,
-        } for check in rejected], hide_index=True, width="stretch")
+        } for check in rejected], hide_index=True)
     st.download_button(
         "Скачать JSON-отчёт каталога",
         json.dumps(fleet.report(cat, result), ensure_ascii=False, indent=2),

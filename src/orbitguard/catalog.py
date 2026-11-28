@@ -318,9 +318,16 @@ def screen(catalog: Catalog, tracks: np.ndarray, times_s: np.ndarray,
         счётчики воронки.
     """
     step = float(times_s[1] - times_s[0])
-    sat_band = altitude_bands_m(tracks[:, 0, :])
-    low = float(np.nanmin(sat_band[:, 0])) - radius_m - ALTITUDE_PAD_M
-    high = float(np.nanmax(sat_band[:, 1])) + radius_m + ALTITUDE_PAD_M
+    # Диапазон по всем узлам всех траекторий: импульс позже t = 0 меняет
+    # орбиту, и состояние на t = 0 его не отражает.
+    samples = tracks.reshape(-1, 6)
+    sat_band = altitude_bands_m(samples)
+    heights = np.linalg.norm(samples[:, :3], axis=1) - EARTH_RADIUS_M
+    pad = radius_m + ALTITUDE_PAD_M
+    low = min(float(np.nanmin(sat_band[:, 0], initial=np.inf)),
+              float(heights.min())) - pad
+    high = (np.inf if np.isnan(sat_band).any()
+            else max(float(sat_band[:, 1].max()), float(heights.max())) + pad)
     flagged: list[dict[int, float]] = [{} for _ in tracks]
     total, open_orbits, kept = len(catalog.ids), 0, 0
     for start in range(0, total, chunk):
