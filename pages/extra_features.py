@@ -127,7 +127,8 @@ def show_catalog() -> None:
         } for check in rejected], hide_index=True)
     st.download_button(
         "Скачать JSON-отчёт каталога",
-        json.dumps(fleet.report(cat, result), ensure_ascii=False, indent=2),
+        json.dumps(fleet.report(cat, result), ensure_ascii=False, indent=2,
+                   allow_nan=False),
         file_name=f"{cat.name}-result.json", mime="application/json",
     )
 

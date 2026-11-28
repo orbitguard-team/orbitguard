@@ -1,6 +1,7 @@
 """Тесты прототипа скрининга каталога (src/orbitguard/catalog.py)."""
 
 import dataclasses
+import json
 import math
 import pathlib
 import sys
@@ -183,7 +184,8 @@ def test_demo_rejects_naive_maneuver(demo_result):
     safe = cat.base.safe_distance_m
     for row in result.rows:
         assert row.after is None or row.after.distance_m > safe
-    report = catalog.report(cat, result)
+    report = json.loads(json.dumps(catalog.report(cat, result),
+                                   allow_nan=False))
     assert report["status"] == "feasible"
     assert report["screening"]["total"] == len(cat.ids)
 
@@ -310,6 +312,10 @@ def test_open_orbit_goes_to_precise_check(dangerous_base):
     assert result.status is models.Status.NO_FEASIBLE_CANDIDATE
     assert result.threats == ("Объект 0",)
     assert result.rows[0].before.distance_m < dangerous_base.safe_distance_m
+    cat = _catalog(state[None], dangerous_base)
+    exported = json.loads(json.dumps(catalog.report(cat, result),
+                                     allow_nan=False))
+    assert exported["neighbors"][0]["band_km"] == [None, None]
 
 
 def test_candidate_after_horizon_rejected(dangerous_base):

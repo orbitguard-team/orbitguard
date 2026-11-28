@@ -636,7 +636,9 @@ def report(catalog: Catalog, result: FleetResult) -> dict[str, Any]:
         "threats": list(result.threats),
         "neighbors": [{
             "name": row.name, "kind": row.kind,
-            "band_km": list(row.band_km),
+            # Для незамкнутой орбиты границы не определены: null, не NaN.
+            "band_km": [x if math.isfinite(x) else None
+                        for x in row.band_km],
             "before": _approach(row.before), "after": _approach(row.after),
         } for row in result.rows],
         "candidates": [{
