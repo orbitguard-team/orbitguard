@@ -1,4 +1,4 @@
-"""Строит синтетический каталог для прототипа скрининга (catalogs/).
+"""Строит синтетический каталог (.npy и SQLite) для прототипа скрининга.
 
 Спутник и главный фрагмент взяты из dangerous_feasible. Остальные N
 объектов случайны (seed фиксирован): LEO 300–1500 км, часть в оболочке
@@ -251,6 +251,10 @@ def main(argv: list[str] | None = None) -> int:
         base_scenario=os.path.relpath(BASE_PATH, out),
         ids=cat.ids, kinds=cat.kinds, states=cat.states, params=cat.params,
         names=cat.names, source=cat.source)
+    catalog.save_catalog_sqlite(
+        out / "catalog.sqlite3",
+        dataclasses.replace(cat, name=f"demo-{len(cat.ids)}"),
+        base_scenario=os.path.relpath(BASE_PATH, out))
     stats = result.stats
     print(f"{out}: {stats.total} объектов → по высотам {stats.after_altitude}"
           f" → скрининг {stats.flagged}; статус {result.status.value}")
