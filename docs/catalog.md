@@ -77,8 +77,7 @@
 - Посмотреть демо-объекты можно командой:
 
   ```sh
-  sqlite3 catalogs/demo/catalog.sqlite3 \\
-    'SELECT object_id, kind, name, rx_m, ry_m, rz_m, vx_mps, vy_mps, vz_mps FROM catalog_objects;'
+  sqlite3 catalogs/demo/catalog.sqlite3 'SELECT object_id, kind, name, rx_m, ry_m, rz_m, vx_mps, vy_mps, vz_mps FROM catalog_objects;'
   ```
 
   Демо-объекты синтетические и не соответствуют реальным спутникам или фрагментам.
