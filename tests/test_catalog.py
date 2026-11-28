@@ -4,8 +4,8 @@ import dataclasses
 import json
 import math
 import os
-import sqlite3
 import pathlib
+import sqlite3
 import sys
 
 import numpy as np
