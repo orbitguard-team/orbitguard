@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-PAGE = Path(__file__).resolve().parents[2] / "pages" / "extra_features.py"
+PAGE = Path(__file__).resolve().parents[2] / "views" / "extra_features.py"
 
 
 def test_extra_page_selects_maneuver_with_neighbors():
@@ -15,6 +15,9 @@ def test_extra_page_selects_maneuver_with_neighbors():
     assert not page.exception
     page.button[0].click().run()
     assert not page.exception
-    assert "Выбран манёвр: 0.250 м/с" in page.success[0].value
-    assert any("Без учёта соседей" in c.value for c in page.caption)
+    assert "Рекомендуемый манёвр:** Δv = 0.250 м/с" in page.success[0].value
+    assert "Если смотреть только на угрозу" in page.info[0].value
+    assert any("Отбор объектов" in m.value for m in page.markdown)
     assert len(page.dataframe) == 2
+    choices = page.dataframe[0].value
+    assert (choices["Итог"] == "★ выбран").sum() == 1

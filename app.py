@@ -960,5 +960,5 @@ def main() -> None:
 if __name__ == "__main__":
     st.navigation([
         st.Page(main, title="Анализ пары", default=True),
-        st.Page("pages/extra_features.py", title="Доп. функции"),
+        st.Page("views/extra_features.py", title="Доп. функции"),
     ]).run()
