@@ -96,7 +96,7 @@ def _direction(check: fleet.CandidateCheck | None) -> str:
     """
     if check is None or not check.rtn_mps:
         return "—"
-    return "разгон (+T)" if check.rtn_mps[1] > 0 else "торможение (−T)"
+    return "ускорить" if check.rtn_mps[1] > 0 else "замедлить"
 
 
 def _verdict(check: fleet.CandidateCheck, best: models.Impulse | None,
@@ -112,27 +112,35 @@ def _verdict(check: fleet.CandidateCheck, best: models.Impulse | None,
         (итог, пояснение).
     """
     if check.impulse is best:
-        return "★ выбран", "самый дешёвый из безопасных"
+        return "⭐ выбран", "наименьшая поправка среди безопасных"
     if check.admissible:
-        return "безопасен", "дороже выбранного"
+        return "✅ подходит", "требует большей поправки скорости"
     reasons = {
         "Исходная угроза не устранена":
             f"угроза остаётся ближе {_num(threshold_m)} м",
         "Новое сближение с соседом":
             f"новый объект ближе {_num(threshold_m)} м",
     }
-    return "отклонён", reasons.get(check.reason, check.reason)
+    return "❌ опасно", reasons.get(check.reason, check.reason)
 
 
-def _decision(result: fleet.FleetResult, threshold_m: float) -> None:
-    """Главный вывод: какой манёвр и почему.
+def _candidate_distance(check: fleet.CandidateCheck,
+                        radius_m: float) -> float:
+    """Расстояние до ближайшего найденного объекта или радиус отбора."""
+    return check.worst.distance_m if check.worst is not None else radius_m
 
-    Args:
-        result: Результат select_maneuver.
-        threshold_m: Порог безопасности, м.
-    """
+
+def _candidate_summary(check: fleet.CandidateCheck, radius_m: float) -> str:
+    """Короткие характеристики варианта для карточки."""
+    return (f"{check.impulse.dv_mps:.3f} м/с · {_when(check.impulse.t_s)} · "
+            f"ближайший объект: {_distance(check.worst, radius_m)}")
+
+
+def _decision(result: fleet.FleetResult, threshold_m: float,
+              radius_m: float) -> None:
+    """Показывает рекомендацию и две понятные альтернативы."""
     status = models.Status
-    by_impulse = {id(c.impulse): c for c in result.checks}
+    by_impulse = {id(check.impulse): check for check in result.checks}
     if result.status is status.ALREADY_SAFE:
         st.success("Манёвр не нужен: ни один объект не подходит ближе "
                    f"{_num(threshold_m)} м.")
@@ -141,30 +149,76 @@ def _decision(result: fleet.FleetResult, threshold_m: float) -> None:
         st.error(result.message)
         return
     threats = ", ".join(f"«{name}»" for name in result.threats)
-    st.markdown(f"**Угроза:** {threats} подходит ближе порога "
-                f"{_num(threshold_m)} м.")
+    st.markdown(f"**Опасное сближение:** {threats} подходит ближе "
+                f"заданного порога {_num(threshold_m)} м.")
     if result.status is status.NO_FEASIBLE_CANDIDATE:
-        st.warning("Ни один из проверенных манёвров не безопасен: каждый "
-                   "оставляет сближение ближе порога. Причины — в таблице.")
+        st.error("Подходящий манёвр среди проверенных вариантов не найден.")
+        closest = max(result.checks,
+                      key=lambda check: _candidate_distance(check, radius_m),
+                      default=None)
+        if closest is not None:
+            st.info("Ближайший к решению проверенный вариант всё ещё "
+                    f"опасен: {_candidate_summary(closest, radius_m)}.")
         return
+
     best = by_impulse[id(result.best)]
-    safe = sum(c.admissible for c in result.checks)
     st.success(
-        f"**Рекомендуемый манёвр:** Δv = {result.best.dv_mps:.3f} м/с, "
-        f"{_direction(best)}, {_when(result.best.t_s)}. "
-        f"Это самый дешёвый из {safe} безопасных вариантов "
-        f"(проверено {len(result.checks)})."
+        f"Рекомендуем: {_direction(best)} на "
+        f"{result.best.dv_mps:.3f} м/с, {_when(result.best.t_s)}. "
+        f"Ближайший объект после манёвра: "
+        f"{_distance(best.worst, radius_m)}."
     )
+
+    best_distance = _candidate_distance(best, radius_m)
+    cheaper = max(
+        (check for check in result.checks
+         if not check.admissible and check.impulse.dv_mps < result.best.dv_mps),
+        key=lambda check: check.impulse.dv_mps, default=None)
+    safer = max(
+        (check for check in result.checks
+         if check.admissible
+         and check.impulse.dv_mps > result.best.dv_mps
+         and check.worst is not None
+         and check.worst.distance_m > best_distance),
+        key=lambda check: check.worst.distance_m, default=None)
+
+    columns = st.columns(3)
+    with columns[0]:
+        with st.container(border=True):
+            st.markdown("**Выбранный вариант**")
+            st.metric("Поправка скорости", f"{result.best.dv_mps:.3f} м/с")
+            st.caption(f"{_direction(best)} · {_when(result.best.t_s)}")
+            st.caption(f"Ближайший объект: {_distance(best.worst, radius_m)}")
+    with columns[1]:
+        with st.container(border=True):
+            st.markdown("**Дешевле, но опасно**")
+            if cheaper is None:
+                st.caption("Проверенного более дешёвого опасного варианта нет.")
+            else:
+                reason = (
+                    "Исходное опасное сближение остаётся."
+                    if "Исходная угроза" in cheaper.reason
+                    else "Появляется новое опасное сближение."
+                )
+                st.error(_candidate_summary(cheaper, radius_m))
+                st.caption(reason)
+    with columns[2]:
+        with st.container(border=True):
+            st.markdown("**Больше расстояние, дороже**")
+            if safer is None:
+                st.caption("Среди проверенных вариантов такого нет.")
+            else:
+                st.info(_candidate_summary(safer, radius_m))
+                st.caption("Расстояние больше, но нужна большая поправка скорости.")
+
     naive = result.naive
     if naive is not None and naive is not result.best:
         cheap = by_impulse[id(naive)]
-        st.info(
-            f"Если смотреть только на угрозу, выбрали бы {naive.dv_mps:.3f} м/с"
-            f", {_direction(cheap)}, {_when(naive.t_s)}. Но тогда спутник "
-            f"подойдёт к «{cheap.worst_name}» на "
-            f"{_num(cheap.worst.distance_m)} м. Поэтому он отклонён."
+        st.caption(
+            f"Если учитывать только исходную угрозу, подошёл бы вариант "
+            f"{naive.dv_mps:.3f} м/с. Но он создаёт сближение с "
+            f"«{cheap.worst_name}» на {_num(cheap.worst.distance_m)} м."
         )
-
 
 def _stages(result: fleet.FleetResult) -> None:
     """Сводка двухэтапного поиска.
@@ -205,26 +259,30 @@ def _funnel(stats: fleet.Stats, threats: int) -> None:
 
 
 def show_catalog() -> None:
-    """Прототип: скрининг каталога и выбор манёвра с учётом соседей."""
-    st.set_page_config(page_title="OrbitGuard · Доп. функции", layout="wide")
-    st.title("Доп. функции: проверка по всему каталогу")
-    with st.expander("Как это работает", expanded=True):
+    """Прототип скрининга каталога и выбора манёвра."""
+    st.set_page_config(page_title="OrbitGuard · Проверка манёвра", layout="wide")
+    st.title("Проверка манёвра среди других объектов")
+    st.caption(
+        "Сравните варианты изменения скорости и проверьте, не останется ли "
+        "опасное сближение и не появится ли новое."
+    )
+    with st.expander("Как устроен расчёт", expanded=False):
         st.markdown(INTRO)
     try:
         cat = fleet.load_catalog(CATALOG_PATH)
     except (ValueError, OSError, KeyError) as exc:
         st.error(f"Не удалось загрузить каталог: {exc}")
         return
+
     base = cat.base
     threshold = base.safe_distance_m
     st.caption(
-        f"Каталог «{cat.name}»: {_num(len(cat.ids))} объектов (синтетические "
-        f"данные) · порог {_num(threshold)} м · горизонт "
+        f"Демонстрационный синтетический каталог · {_num(len(cat.ids))} "
+        f"объектов · порог {_num(threshold)} м · горизонт "
         f"{base.horizon_s / 3600:g} ч"
     )
-    if st.button("Проверить каталог и подобрать манёвр", type="primary"):
-        with st.spinner("Отсев по высоте, быстрая проверка и перебор "
-                        "манёвров…"):
+    if st.button("Проверить и подобрать манёвр", type="primary"):
+        with st.spinner("Проверяем сближения и варианты манёвра…"):
             st.session_state["fleet"] = fleet.select_maneuver(cat)
     result = st.session_state.get("fleet")
     if result is None:
@@ -233,48 +291,55 @@ def show_catalog() -> None:
     radius = result.stats.screen_radius_m if result.stats else 0.0
     if result.stats is not None:
         _funnel(result.stats, len(result.threats))
-    _decision(result, threshold)
+    _decision(result, threshold, radius)
     _stages(result)
 
     if result.checks:
-        st.subheader("Все проверенные манёвры")
-        st.caption("Отсортированы по Δv. Безопасный — после манёвра ни один "
-                   "объект не подходит ближе порога.")
-        rows = []
-        for check in sorted(result.checks,
-                            key=lambda c: (c.impulse.dv_mps, c.impulse.t_s)):
-            verdict, why = _verdict(check, result.best, threshold)
-            rows.append({
-                "Итог": verdict, "Этап": check.stage,
-                "Δv, м/с": f"{check.impulse.dv_mps:.3f}",
-                "Направление": _direction(check),
-                "Когда": _when(check.impulse.t_s),
-                "Ближайший объект": (
-                    f"{check.worst_name}, {_distance(check.worst, radius)}"
-                    if check.worst_name else _distance(check.worst, radius)),
-                "Пояснение": why,
-            })
-        st.dataframe(rows, hide_index=True,
-                     height=min(36 * (len(rows) + 1) + 3, 600))
+        with st.expander(
+                f"Все проверенные варианты манёвра · {len(result.checks)}",
+                expanded=False):
+            st.caption(
+                "Зелёные строки выдерживают заданный порог. Красные "
+                "оставляют исходную угрозу или создают новое сближение."
+            )
+            rows = []
+            for check in sorted(
+                    result.checks,
+                    key=lambda item: (item.impulse.dv_mps, item.impulse.t_s)):
+                verdict, why = _verdict(check, result.best, threshold)
+                rows.append({
+                    "Результат": verdict,
+                    "Этап поиска": check.stage,
+                    "Δv, м/с": f"{check.impulse.dv_mps:.3f}",
+                    "Направление": _direction(check),
+                    "Когда": _when(check.impulse.t_s),
+                    "Ближайший объект": (
+                        f"{check.worst_name}, {_distance(check.worst, radius)}"
+                        if check.worst_name else _distance(check.worst, radius)),
+                    "Пояснение": why,
+                })
+            st.dataframe(
+                rows, hide_index=True,
+                height=min(36 * (len(rows) + 1) + 3, 600)
+            )
 
-    st.subheader("Объекты рядом со спутником")
-    st.caption(f"Точное минимальное расстояние за {base.horizon_s / 3600:g} ч"
-               f" без манёвра и после выбранного манёвра. «Дальше "
-               f"{radius / METERS_PER_KM:g} км» — объект не прошёл быструю "
-               "проверку, точно не считался.")
-    st.dataframe([{
-        "Объект": row.name,
-        "Тип": KIND_LABELS.get(row.kind, row.kind),
-        "Высоты орбиты, км": (
-            f"{_num(row.band_km[0])}–{_num(row.band_km[1])}"
-            if all(map(math.isfinite, row.band_km)) else "незамкнутая"),
-        "Без манёвра": _distance(row.before, radius),
-        "После манёвра": _distance(row.after, radius),
-        "Опасен": ("да, до манёвра" if row.before
-                   and row.before.distance_m < threshold else "нет"),
-    } for row in result.rows], hide_index=True)
+    with st.expander("Объекты, прошедшие точную проверку", expanded=False):
+        st.caption(
+            f"Минимальное расстояние за {base.horizon_s / 3600:g} ч до и "
+            f"после манёвра. Объекты дальше {radius / METERS_PER_KM:g} км "
+            "не попали в точную проверку."
+        )
+        st.dataframe([{
+            "Объект": row.name,
+            "До манёвра": _distance(row.before, radius),
+            "После манёвра": _distance(row.after, radius),
+            "Порог выдержан": (
+                "да" if row.after is None
+                or row.after.distance_m >= threshold else "нет"),
+        } for row in result.rows], hide_index=True)
+
     st.download_button(
-        "Скачать JSON-отчёт",
+        "Скачать подробный JSON-отчёт",
         json.dumps(fleet.report(cat, result), ensure_ascii=False, indent=2,
                    allow_nan=False),
         file_name=f"{cat.name}-result.json", mime="application/json",
