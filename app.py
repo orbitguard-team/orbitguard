@@ -169,37 +169,168 @@ def _add_marker(
     )
 
 
-def _add_distance(
-    figure: go.Figure, satellite: models.Trajectory, debris: models.Trajectory,
-    approach: models.Approach, name: str, color: str,
-) -> None:
-    """Сравнивает положения объектов в одни и те же моменты времени.
+def _distance_figure(
+    run: Run, before: models.ConjunctionResult,
+    after: models.ConjunctionResult | None,
+) -> go.Figure:
+    """Рисует крупный план минимумов и порога в метрах.
 
     Args:
-        figure: График расстояния.
-        satellite: Траектория спутника в СИ.
-        debris: Траектория второго объекта в СИ.
-        approach: Рассчитанный минимум расстояния.
-        name: Название ряда.
-        color: Цвет линии и маркера.
+        run: Траектории и настройки одного запуска.
+        before: Результат сближения без манёвра.
+        after: Результат после манёвра, если он найден.
+
+    Returns:
+        График расстояния с подписанными минимумами.
     """
-    times = np.union1d(satellite.t_s, debris.t_s)
-    times = np.union1d(times, [approach.t_s])
-    distances = [
-        np.linalg.norm(
-            satellite.state_at(float(time))[:3]
-            - debris.state_at(float(time))[:3]
-        ) / METERS_PER_KM
-        for time in times
+    closest = before.closest
+    other = after.closest if after is not None else closest
+    threshold = run.scenario.safe_distance_m
+    scale = max(threshold, closest.distance_m, other.distance_m)
+    speed = max(closest.rel_speed_mps, other.rel_speed_mps, 1.0)
+    horizon = run.scenario.horizon_s
+    padding = min(horizon / 2, 5 * scale / speed)
+    times = np.linspace(
+        max(0.0, min(closest.t_s, other.t_s) - padding),
+        min(horizon, max(closest.t_s, other.t_s) + padding),
+        401,
+    )
+    figure = go.Figure()
+    series = [(run.before, closest, "Без манёвра", "#1565c0")]
+    if after is not None:
+        series.append((run.after, other, "С манёвром", "#00835d"))
+    for track, minimum, label, color in series:
+        samples = np.union1d(times, [minimum.t_s])
+        distances = [
+            np.linalg.norm(track.state_at(t)[:3] - run.debris.state_at(t)[:3])
+            for t in samples
+        ]
+        figure.add_scatter(
+            x=samples - closest.t_s, y=distances, mode="lines", name=label,
+            line={"color": color, "width": 3},
+            hovertemplate="%{x:.3f} с · %{y:.2f} м<extra></extra>",
+        )
+        figure.add_scatter(
+            x=[minimum.t_s - closest.t_s], y=[minimum.distance_m],
+            mode="markers+text", name=f"Минимум · {label.lower()}",
+            text=[f"{minimum.distance_m:.2f} м"], textposition="top center",
+            textfont={"color": color}, marker={"color": color, "size": 10},
+            showlegend=False, hovertemplate="%{text}<extra></extra>",
+        )
+    figure.add_hline(
+        y=threshold, line_dash="dash", line_color="#45556c",
+        annotation_text=f"Порог {threshold:g} м",
+    )
+    figure.update_layout(
+        xaxis_title=(
+            f"Секунды относительно исходного сближения ({closest.t_s:g} с)"
+        ),
+        yaxis={"title": "Расстояние между объектами, м",
+               "range": [0, 2.6 * scale]},
+        legend={"orientation": "h"}, height=425,
+        margin={"l": 5, "r": 16, "t": 20, "b": 10},
+    )
+    return figure
+
+
+def _encounter_scene(run: Run, closest: models.Approach) -> go.Figure:
+    """Строит 3D крупным планом в один момент для всех объектов.
+
+    Args:
+        run: Рассчитанные траектории.
+        closest: Минимум без манёвра, задающий момент сравнения.
+
+    Returns:
+        Фигура в километрах с началом координат в позиции мусора.
+    """
+    time_s = closest.t_s
+    origin = run.debris.state_at(time_s)[:3]
+    paths = [
+        (run.debris, "Мусор", "#ce6600"),
+        (run.before, "Спутник без манёвра", "#1565c0"),
     ]
-    figure.add_scatter(
-        x=times, y=distances, mode="lines", name=name, line={"color": color},
+    if run.after is not None:
+        paths.append((run.after, "Спутник с манёвром", "#00835d"))
+    positions = [
+        (track.state_at(time_s)[:3] - origin) / METERS_PER_KM
+        for track, _, _ in paths
+    ]
+    scale_km = max(0.001, *(np.linalg.norm(point) for point in positions))
+    padding = min(
+        run.scenario.horizon_s / 2,
+        METERS_PER_KM * scale_km / max(closest.rel_speed_mps, 1.0),
     )
-    figure.add_scatter(
-        x=[approach.t_s], y=[approach.distance_m / METERS_PER_KM],
-        mode="markers", name=f"Минимум · {name.lower()}",
-        marker={"color": color, "size": 9},
+    times = np.linspace(
+        max(0.0, time_s - padding),
+        min(run.scenario.horizon_s, time_s + padding), 161,
     )
+    figure = go.Figure()
+    for (track, label, color), point in zip(paths, positions):
+        states = np.array([track.state_at(t)[:3] for t in times])
+        x, y, z = ((states - origin) / METERS_PER_KM).T
+        figure.add_scatter3d(
+            x=x, y=y, z=z, mode="lines", name=label, legendgroup=label,
+            line={"color": color, "width": 6}, hoverinfo="skip",
+        )
+        figure.add_scatter3d(
+            x=[point[0]], y=[point[1]], z=[point[2]], mode="markers",
+            name=label, legendgroup=label, showlegend=False,
+            marker={"size": 6, "color": color},
+            hovertemplate=f"{label} · t = {time_s:.3f} с<extra></extra>",
+        )
+        if track is not run.debris:
+            figure.add_scatter3d(
+                x=[0, point[0]], y=[0, point[1]], z=[0, point[2]],
+                mode="lines", name=label, legendgroup=label, showlegend=False,
+                line={"color": color, "dash": "dot", "width": 4},
+                hovertemplate=(
+                    f"{label} · {np.linalg.norm(point):.3f} км"
+                    "<extra></extra>"
+                ),
+            )
+    camera = {"projection": {"type": "orthographic"}}
+    if len(positions) == 3:
+        normal = np.cross(positions[1], positions[2])
+        length = np.linalg.norm(normal)
+        if length > 1e-12:
+            camera["eye"] = dict(zip(("x", "y", "z"), 2 * normal / length))
+    figure.update_layout(
+        height=480, legend={"orientation": "h"},
+        margin={"l": 0, "r": 0, "t": 12, "b": 0},
+        scene={
+            "xaxis_title": "ΔX, км", "yaxis_title": "ΔY, км",
+            "zaxis_title": "ΔZ, км", "aspectmode": "data", "camera": camera,
+        },
+    )
+    return figure
+
+
+def _show_minima(
+    before: models.ConjunctionResult, after: models.ConjunctionResult | None,
+    horizon_s: float,
+) -> None:
+    """Показывает минимумы двух вариантов с их собственными моментами.
+
+    Args:
+        before: Сближения без манёвра.
+        after: Сближения после манёвра, если он найден.
+        horizon_s: Конец интервала расчёта, с.
+    """
+    rows = []
+    for label, result in (("Без манёвра", before), ("С манёвром", after)):
+        if result is None:
+            continue
+        for item in result.all_minima:
+            if 0 < item.t_s < horizon_s or item == result.closest:
+                rows.append({
+                    "Вариант": label,
+                    "Время от начала, с": f"{item.t_s:.2f}",
+                    "Расстояние, м": f"{item.distance_m:.2f}",
+                    "Отметка": (
+                        "Наименьшая дистанция" if item == result.closest else ""
+                    ),
+                })
+    st.table(rows)
 
 
 def _julian_date(epoch: datetime) -> float:
@@ -447,8 +578,8 @@ def _add_view_buttons(figure: go.Figure) -> None:
     }])
 
 
-def show_charts(run: Run) -> None:
-    """Строит графики рассчитанных траекторий и расстояния.
+def _show_full_orbits(run: Run) -> None:
+    """Показывает орбиты целиком.
 
     Args:
         run: Результат одного запуска и его траектории.
@@ -457,7 +588,6 @@ def show_charts(run: Run) -> None:
     if run.before is None or run.debris is None or result.before is None:
         return
     positions = go.Figure()
-    distances = go.Figure()
     _add_earth(positions, run.scenario.epoch)
     _add_moon(positions, run.scenario.epoch)
     _add_path(positions, run.debris, run.scenario.debris.name, "#f59e0b")
@@ -465,10 +595,6 @@ def show_charts(run: Run) -> None:
     _add_marker(
         positions, run.before, result.before.closest.t_s, "Сближение до",
         "#ef4444",
-    )
-    _add_distance(
-        distances, run.before, run.debris, result.before.closest,
-        "До манёвра", "#38bdf8",
     )
     if run.after is not None and result.after is not None and result.best:
         _add_path(positions, run.after, "Спутник после манёвра", "#34d399")
@@ -479,13 +605,6 @@ def show_charts(run: Run) -> None:
         _add_marker(
             positions, run.after, result.best.t_s, "Импульс", "#facc15",
         )
-        _add_distance(
-            distances, run.after, run.debris, result.after.closest,
-            "После манёвра", "#34d399",
-        )
-        distances.add_vline(
-            x=result.best.t_s, line_dash="dot", annotation_text="Импульс",
-        )
 
     _add_satellite(positions, run.after or run.before, 0.0)
     _add_view_buttons(positions)
@@ -493,17 +612,35 @@ def show_charts(run: Run) -> None:
         "xaxis_title": "X, км", "yaxis_title": "Y, км",
         "zaxis_title": "Z, км", "aspectmode": "data",
     })
-    distances.add_hline(
-        y=run.scenario.safe_distance_m / METERS_PER_KM,
-        line_dash="dash", annotation_text="Порог",
-    )
-    distances.update_layout(
-        xaxis_title="Время от эпохи, с", yaxis_title="Расстояние, км",
-    )
-    st.subheader("Траектории")
     st.plotly_chart(positions)
-    st.subheader("Расстояние между объектами")
-    st.plotly_chart(distances)
+
+
+def show_charts(run: Run) -> None:
+    """Показывает сближение крупным планом и общий вид орбит.
+
+    Args:
+        run: Результат одного запуска и его траектории.
+    """
+    before = run.result.before
+    if run.before is None or run.debris is None or before is None:
+        return
+    after = run.result.after if run.after is not None else None
+    st.subheader("Расстояние в момент сближения")
+    st.caption(
+        "Точки показывают минимумы за весь расчёт. "
+        "Горизонтальная линия — заданный порог."
+    )
+    st.plotly_chart(_distance_figure(run, before, after))
+    with st.expander("Сближения за весь расчёт", expanded=True):
+        _show_minima(before, after, run.scenario.horizon_s)
+    with st.expander("3D крупным планом"):
+        st.caption(
+            "Точки показывают положения в один и тот же момент. "
+            "Минимум с манёвром может наступить чуть раньше или позже."
+        )
+        st.plotly_chart(_encounter_scene(run, before.closest))
+    with st.expander("Полные орбиты · место импульса"):
+        _show_full_orbits(run)
 
 
 def clear_run() -> None:
