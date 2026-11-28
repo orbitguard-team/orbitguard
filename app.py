@@ -46,6 +46,8 @@ MOON_COLORS = ((0.0, "#6b6b6b"), (1.0, "#d9d9d9"))
 # Условная модель спутника: корпус и две панели, км (масштаб увеличен).
 SATELLITE_BODY_KM = 200.0
 SATELLITE_PANEL_KM = (700.0, 220.0)
+# Ниже этой касательной скорости ориентация по орбите не определена, м/с.
+SATELLITE_MIN_SPEED_MPS = 1e-6
 
 
 @dataclass(frozen=True)
@@ -391,6 +393,11 @@ def _add_satellite(
     center = state[:3] / METERS_PER_KM
     radial = center / np.linalg.norm(center)
     along = state[3:] - np.dot(state[3:], radial) * radial
+    if np.linalg.norm(along) <= SATELLITE_MIN_SPEED_MPS:
+        # Без касательной скорости плоскость орбиты не задана: берём любую
+        # ось, перпендикулярную радиусу, чтобы модель не превратилась в NaN.
+        axis = np.eye(3)[np.argmin(np.abs(radial))]
+        along = np.cross(axis, radial)
     along /= np.linalg.norm(along)
     normal = np.cross(radial, along)
     half = SATELLITE_BODY_KM / 2
