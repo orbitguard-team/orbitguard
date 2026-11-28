@@ -1,0 +1,651 @@
+"""Прототип: скрининг большого каталога и выбор манёвра с учётом соседей.
+
+Расширение сверх задания MVP. Поток данных рассчитан на каталог любого
+размера (десятки тысяч спутников, миллионы фрагментов):
+
+1. Каталог — папка с массивами .npy (``states.npy`` (N, 6) в ECI-J2000 на
+   эпохе базового сценария, ``ids.npy``, ``kinds.npy``, ``params.npy``) и
+   ``meta.json``. Массивы читаются через mmap и обрабатываются чанками,
+   поэтому весь каталог в память не загружается.
+2. Грубый фильтр: высоты перигея и апогея (задача двух тел) векторно.
+   Объект остаётся, если его диапазон высот пересекает диапазон спутника
+   с запасом.
+3. Скрининг: оставшиеся объекты чанка распространяются аналитически
+   (векторный Кеплер, f и g через приращение эксцентрической аномалии)
+   на сетке времени. Спутник — тем же RK45, что в MVP: без манёвра и для
+   каждого кандидата сразу, за один проход по каталогу. Минимум на шаге
+   уточняется линейным относительным движением.
+4. Точный расчёт: только пары, у которых оценка ближе радиуса скрининга
+   (порог + запас на расхождение моделей), считаются RK45 и
+   ``find_closest_approach``.
+5. Манёвр: кандидат допустим, если ни одна пара спутник–объект не ближе
+   порога с запасом. Из допустимых выбирается минимальный Δv.
+
+Минимум по конечной сетке кандидатов не является доказанным глобальным
+оптимумом. Минимальная дистанция детерминирована и не является
+вероятностью столкновения. Аналитический скрининг не учитывает
+возмущения, поэтому при включённых силах запас скрининга увеличен.
+"""
+
+import dataclasses
+import json
+import math
+import pathlib
+from collections.abc import Sequence
+from typing import Any
+
+import numpy as np
+
+from . import models
+from .conjunction import find_closest_approach
+from .constants import EARTH_RADIUS_M, MU_EARTH_M3_S2
+from .maneuver import build_rtn_candidates
+from .propagation import propagate
+from .scenarios import load_scenario
+
+KINDS = ("debris", "satellite", "rocket_body")
+# Дрейф высоты за горизонт и изменение орбиты манёвром, м.
+ALTITUDE_PAD_M = 10_000.0
+# Запас скрининга на расхождение Кеплера и RK45, м.
+SCREEN_PAD_M = 5_000.0
+SCREEN_PAD_PERTURBED_M = 100_000.0
+SCREEN_STEP_S = 60.0
+CHUNK = 4_096
+KEPLER_ITERATIONS = 20
+# Сетка кандидатов прототипа.
+TIME_SAMPLES = 3
+BUDGET_FRACTIONS = (0.2, 0.5, 1.0)
+DIRECTIONS_RTN = ((0.0, 1.0, 0.0), (0.0, -1.0, 0.0))
+
+
+@dataclasses.dataclass(frozen=True)
+class Catalog:  # pylint: disable=too-many-instance-attributes
+    """Каталог объектов на эпохе базового сценария.
+
+    Attributes:
+        name: Имя каталога.
+        base: Спутник, эпоха, горизонт, порог, окно и силы.
+        ids: (N,) целые идентификаторы.
+        kinds: (N,) коды типов, индекс в KINDS.
+        states: (N, 6) ECI, м и м/с; может быть np.memmap.
+        params: (N, 3) mass_kg, area_m2, cd или None.
+        names: Имена отдельных объектов по id.
+        source: Происхождение данных.
+    """
+
+    name: str
+    base: models.Scenario
+    ids: np.ndarray
+    kinds: np.ndarray
+    states: np.ndarray
+    params: np.ndarray | None = None
+    names: dict[int, str] = dataclasses.field(default_factory=dict)
+    source: str = ""
+
+    def __post_init__(self) -> None:
+        count = len(self.ids)
+        if count == 0:
+            raise ValueError("Каталог пуст")
+        if self.states.shape != (count, 6) or len(self.kinds) != count:
+            raise ValueError("Размеры ids, kinds и states не совпадают")
+        if self.params is not None and self.params.shape != (count, 3):
+            raise ValueError("params должен иметь форму (N, 3)")
+
+    def label(self, index: int) -> str:
+        """Имя объекта по индексу.
+
+        Args:
+            index: Индекс в каталоге.
+
+        Returns:
+            Имя из names или «Объект id».
+        """
+        ident = int(self.ids[index])
+        return self.names.get(ident, f"Объект {ident}")
+
+    def kind(self, index: int) -> str:
+        """Тип объекта по индексу.
+
+        Args:
+            index: Индекс в каталоге.
+
+        Returns:
+            Строка из KINDS.
+        """
+        return KINDS[int(self.kinds[index])]
+
+    def body(self, index: int) -> models.SpaceObject:
+        """Объект для точного RK45.
+
+        Args:
+            index: Индекс в каталоге.
+
+        Returns:
+            SpaceObject с параметрами тела, если они заданы.
+        """
+        physics = {}
+        if self.params is not None:
+            mass, area, drag = (float(x) for x in self.params[index])
+            physics = {"mass_kg": mass, "area_m2": area, "cd": drag}
+        return models.SpaceObject(self.label(index),
+                                  np.asarray(self.states[index]), **physics)
+
+
+@dataclasses.dataclass(frozen=True)
+class NeighborRow:
+    """Строка таблицы «сосед → минимум до/после», дистанции точные, м.
+
+    None означает, что скрининг не нашёл этот объект ближе радиуса.
+    """
+
+    name: str
+    kind: str
+    band_km: tuple[float, float]
+    before: models.Approach | None
+    after: models.Approach | None
+
+
+@dataclasses.dataclass(frozen=True)
+class CandidateCheck:
+    """Кандидат и ближайший объект после манёвра."""
+
+    impulse: models.Impulse
+    admissible: bool
+    rtn_mps: tuple[float, float, float] | None = None
+    worst_name: str = ""
+    worst: models.Approach | None = None
+    reason: str = ""
+
+
+@dataclasses.dataclass(frozen=True)
+class Stats:
+    """Счётчики воронки фильтров."""
+
+    total: int
+    open_orbits: int
+    after_altitude: int
+    flagged: int
+    screen_radius_m: float
+
+
+@dataclasses.dataclass(frozen=True)
+class FleetResult:
+    """Исход выбора манёвра против каталога."""
+
+    status: models.Status
+    best: models.Impulse | None
+    threats: tuple[str, ...]
+    rows: tuple[NeighborRow, ...]
+    stats: Stats | None
+    checks: tuple[CandidateCheck, ...] = ()
+    naive: models.Impulse | None = None
+    message: str = ""
+
+
+def altitude_bands_m(states: np.ndarray) -> np.ndarray:
+    """Высоты перигея и апогея над сферой, векторно.
+
+    Args:
+        states: (N, 6) ECI, м и м/с.
+
+    Returns:
+        (N, 2) перигей и апогей, м; для незамкнутых орбит NaN.
+    """
+    position, velocity = states[:, :3], states[:, 3:]
+    radius = np.linalg.norm(position, axis=1)
+    energy = np.einsum("ij,ij->i", velocity, velocity) / 2 - (
+        MU_EARTH_M3_S2 / radius)
+    moment = np.cross(position, velocity)
+    ecc = np.linalg.norm(np.cross(velocity, moment) / MU_EARTH_M3_S2
+                         - position / radius[:, None], axis=1)
+    closed = (energy < 0) & (ecc < 1)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        sma = np.where(closed, -MU_EARTH_M3_S2 / (2 * energy), np.nan)
+    return np.column_stack((sma * (1 - ecc), sma * (1 + ecc))) - EARTH_RADIUS_M
+
+
+def kepler_states(states: np.ndarray, times_s: np.ndarray) -> np.ndarray:
+    """Аналитическое распространение замкнутых орбит в центральном поле.
+
+    Используются f и g через приращение эксцентрической аномалии ΔE,
+    без особенностей для круговых и экваториальных орбит.
+
+    Args:
+        states: (C, 6) ECI на t = 0, м и м/с; только эллиптические орбиты.
+        times_s: (T,) моменты от эпохи, с.
+
+    Returns:
+        (C, T, 6) состояния, м и м/с.
+    """
+    r0v, v0v = states[:, None, :3], states[:, None, 3:]
+    r0 = np.linalg.norm(states[:, :3], axis=1)[:, None]
+    speed2 = np.einsum("ij,ij->i", states[:, 3:], states[:, 3:])[:, None]
+    sma = 1 / (2 / r0 - speed2 / MU_EARTH_M3_S2)
+    sigma = np.einsum("ij,ij->i", states[:, :3], states[:, 3:])[:, None] / (
+        np.sqrt(MU_EARTH_M3_S2))
+    root_a = np.sqrt(sma)
+    mean = np.sqrt(MU_EARTH_M3_S2 / sma**3) * times_s[None, :]
+    ecos, esin = 1 - r0 / sma, sigma / root_a
+    delta = mean.copy()
+    for _ in range(KEPLER_ITERATIONS):
+        sin_d, cos_d = np.sin(delta), np.cos(delta)
+        residual = delta - ecos * sin_d + esin * (1 - cos_d) - mean
+        delta -= residual / (1 - ecos * cos_d + esin * sin_d)
+    sin_d, cos_d = np.sin(delta), np.cos(delta)
+    radius = sma + (r0 - sma) * cos_d + sigma * root_a * sin_d
+    f = 1 - sma / r0 * (1 - cos_d)
+    g = times_s[None, :] - np.sqrt(sma**3 / MU_EARTH_M3_S2) * (delta - sin_d)
+    f_dot = -np.sqrt(MU_EARTH_M3_S2 * sma) * sin_d / (radius * r0)
+    g_dot = 1 - sma / radius * (1 - cos_d)
+    position = f[..., None] * r0v + g[..., None] * v0v
+    velocity = f_dot[..., None] * r0v + g_dot[..., None] * v0v
+    return np.concatenate((position, velocity), axis=2)
+
+
+def linear_minima(relative: np.ndarray, step_s: float) -> np.ndarray:
+    """Минимум дистанции около каждого узла по линейному движению.
+
+    Args:
+        relative: (..., T, 6) относительные состояния, м и м/с.
+        step_s: Шаг сетки, с.
+
+    Returns:
+        (...,) минимальная дистанция по всем узлам, м.
+    """
+    position, velocity = relative[..., :3], relative[..., 3:]
+    speed2 = np.maximum(np.einsum("...i,...i->...", velocity, velocity), 1e-12)
+    tau = np.clip(-np.einsum("...i,...i->...", position, velocity) / speed2,
+                  -step_s / 2, step_s / 2)
+    distance = np.linalg.norm(position + velocity * tau[..., None], axis=-1)
+    return distance.min(axis=-1)
+
+
+def rtn_components(trajectory: models.Trajectory,
+                   impulse: models.Impulse) -> tuple[float, float, float]:
+    """Компоненты импульса в базисе RTN по левому пределу состояния.
+
+    Args:
+        trajectory: Траектория спутника без манёвра.
+        impulse: Импульс ECI.
+
+    Returns:
+        (R, T, N), м/с.
+    """
+    state = trajectory.state_at(impulse.t_s, side="left")
+    radial = state[:3] / np.linalg.norm(state[:3])
+    normal = np.cross(state[:3], state[3:])
+    normal = normal / np.linalg.norm(normal)
+    basis = (radial, np.cross(normal, radial), normal)
+    return tuple(float(axis @ impulse.dv_eci_mps) for axis in basis)
+
+
+def grid_candidates(
+    trajectory: models.Trajectory, limits: models.ManeuverLimits,
+) -> tuple[models.Impulse, ...]:
+    """Сетка RTN-импульсов прототипа в окне манёвра.
+
+    Args:
+        trajectory: Траектория спутника без манёвра.
+        limits: Бюджет Δv и окно импульса.
+
+    Returns:
+        Импульсы ECI; пустой кортеж при нулевом бюджете.
+    """
+    if limits.dv_max_mps <= 0:
+        return ()
+    times = np.unique(np.linspace(limits.t_earliest_s, limits.t_latest_s,
+                                  TIME_SAMPLES))
+    return build_rtn_candidates(
+        trajectory, times_s=times.tolist(),
+        magnitudes_mps=[limits.dv_max_mps * f for f in BUDGET_FRACTIONS],
+        directions_rtn=[np.array(d) for d in DIRECTIONS_RTN],
+    )
+
+
+def screen(catalog: Catalog, tracks: np.ndarray, times_s: np.ndarray,
+           radius_m: float, *, chunk: int = CHUNK,
+           ) -> tuple[list[dict[int, float]], Stats]:
+    """Один проход по каталогу для всех траекторий спутника.
+
+    Args:
+        catalog: Каталог; states читаются чанками.
+        tracks: (K, T, 6) траектории спутника на сетке times_s.
+        times_s: (T,) равномерная сетка, с.
+        radius_m: Радиус скрининга, м.
+        chunk: Объектов в чанке.
+
+    Returns:
+        Для каждой траектории {индекс объекта: оценка минимума, м} и
+        счётчики воронки.
+    """
+    step = float(times_s[1] - times_s[0])
+    # Диапазон по всем узлам всех траекторий: импульс позже t = 0 меняет
+    # орбиту, и состояние на t = 0 его не отражает.
+    samples = tracks.reshape(-1, 6)
+    sat_band = altitude_bands_m(samples)
+    heights = np.linalg.norm(samples[:, :3], axis=1) - EARTH_RADIUS_M
+    pad = radius_m + ALTITUDE_PAD_M
+    low = min(float(np.nanmin(sat_band[:, 0], initial=np.inf)),
+              float(heights.min())) - pad
+    high = (np.inf if np.isnan(sat_band).any()
+            else max(float(sat_band[:, 1].max()), float(heights.max())) + pad)
+    flagged: list[dict[int, float]] = [{} for _ in tracks]
+    total, open_orbits, kept = len(catalog.ids), 0, 0
+    for start in range(0, total, chunk):
+        states = np.asarray(catalog.states[start:start + chunk],
+                            dtype=float)
+        bands = altitude_bands_m(states)
+        closed = np.isfinite(bands).all(axis=1)
+        # Незамкнутые орбиты Кеплер-скрининг не покрывает: сразу в RK45.
+        for local in np.flatnonzero(~closed):
+            for found in flagged:
+                found[start + int(local)] = math.nan
+        open_orbits += int((~closed).sum())
+        mask = closed & (bands[:, 0] <= high) & (bands[:, 1] >= low)
+        index = np.flatnonzero(mask)
+        kept += index.size
+        if not index.size:
+            continue
+        objects = kepler_states(states[index], times_s)
+        for k, track in enumerate(tracks):
+            minima = linear_minima(objects - track[None], step)
+            for local in np.flatnonzero(minima < radius_m):
+                flagged[k][start + int(index[local])] = float(minima[local])
+    union = set().union(*flagged)
+    return flagged, Stats(total, open_orbits, kept, len(union), radius_m)
+
+
+# Шаги пайплайна держим в одной функции, чтобы журнал был виден целиком.
+def select_maneuver(  # pylint: disable=too-many-locals,too-many-branches
+    catalog: Catalog,
+    *,
+    candidates: Sequence[models.Impulse] | None = None,
+    chunk: int = CHUNK,
+) -> FleetResult:
+    """Скрининг каталога и выбор манёвра без новых опасных сближений.
+
+    Args:
+        catalog: Спутник, пороги и объекты каталога.
+        candidates: Импульсы ECI; по умолчанию сетка grid_candidates.
+        chunk: Объектов в чанке скрининга.
+
+    Returns:
+        Статус, выбранный импульс, таблица соседей и журнал кандидатов.
+        naive — импульс, который выбрал бы поиск только против исходных
+        угроз, без проверки соседей.
+    """
+    base = catalog.base
+    span = (0.0, base.horizon_s)
+    numerics = base.numerics
+    forces = base.forces
+    perturbed = forces.j2 or forces.drag or forces.moon or forces.sun
+    radius = base.safe_distance_m + (
+        SCREEN_PAD_PERTURBED_M if perturbed else SCREEN_PAD_M)
+
+    def track(obj: models.SpaceObject,
+              impulses: tuple[models.Impulse, ...] = ()) -> models.Trajectory:
+        """RK45 на горизонте базового сценария.
+
+        Args:
+            obj: Объект с начальным состоянием.
+            impulses: Импульсы спутника, не более одного.
+
+        Returns:
+            Траектория в ECI-J2000.
+        """
+        return propagate(obj, base.epoch, span, forces,
+                         numerics=numerics, impulses=impulses)
+
+    try:
+        nominal = track(base.satellite)
+    except models.PropagationError as exc:
+        return FleetResult(models.Status.PROPAGATION_FAILED, None, (), (),
+                           None, message=f"Сбой распространения: {exc}")
+    if candidates is None:
+        candidates = grid_candidates(nominal, base.limits)
+    limits = base.limits
+    checks: list[CandidateCheck | None] = []
+    satellites = [nominal]
+    for impulse in candidates:
+        reason = ""
+        if not limits.t_earliest_s <= impulse.t_s <= limits.t_latest_s:
+            reason = "Время импульса вне окна манёвра"
+        elif impulse.dv_mps > limits.dv_max_mps:
+            reason = "Превышен предел Δv"
+        else:
+            try:
+                satellites.append(track(base.satellite, (impulse,)))
+            except models.PropagationError as exc:
+                reason = f"Сбой распространения: {exc}"
+        inside = 0.0 <= impulse.t_s <= base.horizon_s
+        checks.append(CandidateCheck(
+            impulse, False,
+            rtn_components(nominal, impulse) if inside else None,
+            reason=reason) if reason else None)
+
+    count = max(2, int(np.ceil(base.horizon_s / SCREEN_STEP_S)) + 1)
+    times = np.linspace(0.0, base.horizon_s, count)
+    tracks = np.array([[sat.state_at(t) for t in times] for sat in satellites])
+    flagged, stats = screen(catalog, tracks, times, radius, chunk=chunk)
+
+    bodies: dict[int, models.Trajectory] = {}
+    precise: list[dict[int, models.ConjunctionResult]] = []
+    try:
+        for sat, found in zip(satellites, flagged):
+            results = {}
+            for index in found:
+                if index not in bodies:
+                    bodies[index] = track(catalog.body(index))
+                results[index] = find_closest_approach(
+                    sat, bodies[index], base.safe_distance_m, span,
+                    numerics=numerics)
+            precise.append(results)
+    except models.PropagationError as exc:
+        return FleetResult(models.Status.PROPAGATION_FAILED, None, (), (),
+                           stats, message=f"Сбой распространения: {exc}")
+
+    before = precise[0]
+    threats = [i for i, res in before.items() if not res.accepted]
+
+    def rows(after: dict[int, models.ConjunctionResult] | None
+             ) -> tuple[NeighborRow, ...]:
+        """Таблица по объектам, найденным скринингом.
+
+        Args:
+            after: Точные результаты для выбранного манёвра или None.
+
+        Returns:
+            Строки, отсортированные по наименьшей дистанции.
+        """
+        shown = sorted(set(before) | set(after or {}), key=lambda i: min(
+            res[i].closest.distance_m for res in (before, after or {})
+            if i in res))
+        table = []
+        for index in shown:
+            band = altitude_bands_m(np.asarray(catalog.states[index:index + 1],
+                                               dtype=float))[0] / 1000
+            table.append(NeighborRow(
+                catalog.label(index), catalog.kind(index),
+                (float(band[0]), float(band[1])),
+                before[index].closest if index in before else None,
+                after[index].closest if after and index in after else None,
+            ))
+        return tuple(table)
+
+    names = tuple(catalog.label(i) for i in threats)
+    if not threats:
+        return FleetResult(models.Status.ALREADY_SAFE, None, (), rows(None),
+                           stats)
+
+    results_by_check = {}
+    tracked = iter(precise[1:])
+    for position, check in enumerate(checks):
+        if check is not None:
+            continue
+        after = next(tracked)
+        bad = [i for i, res in after.items() if not res.accepted]
+        worst = min(after, default=None,
+                    key=lambda i, res=after: res[i].closest.distance_m)
+        if not bad:
+            reason = ""
+        elif any(i in threats for i in bad):
+            reason = "Исходная угроза не устранена"
+        else:
+            reason = "Новое сближение с соседом"
+        checks[position] = CandidateCheck(
+            candidates[position], not bad,
+            rtn_components(nominal, candidates[position]),
+            catalog.label(worst) if worst is not None else "",
+            after[worst].closest if worst is not None else None, reason)
+        results_by_check[position] = after
+
+    def cheapest(indices: Sequence[int]) -> int | None:
+        """Индекс кандидата с минимальным Δv, затем ранним временем.
+
+        Args:
+            indices: Индексы кандидатов.
+
+        Returns:
+            Индекс или None для пустого списка.
+        """
+        return min(indices, default=None, key=lambda i: (
+            candidates[i].dv_mps, candidates[i].t_s))
+
+    final = tuple(checks)
+    safe = cheapest([i for i in results_by_check if final[i].admissible])
+    naive = cheapest([
+        i for i, res in results_by_check.items()
+        if all(t not in res or res[t].accepted for t in threats)])
+    naive_impulse = candidates[naive] if naive is not None else None
+    if safe is None:
+        return FleetResult(models.Status.NO_FEASIBLE_CANDIDATE, None, names,
+                           rows(None), stats, final, naive_impulse)
+    return FleetResult(models.Status.FEASIBLE, candidates[safe], names,
+                       rows(results_by_check[safe]), stats, final,
+                       naive_impulse)
+
+
+def save_catalog(directory: str | pathlib.Path, *, name: str,
+                 base_scenario: str, ids: np.ndarray, kinds: np.ndarray,
+                 states: np.ndarray, params: np.ndarray | None = None,
+                 names: dict[int, str] | None = None,
+                 source: str = "") -> None:
+    """Пишет каталог в папку: массивы .npy и meta.json.
+
+    Args:
+        directory: Папка каталога.
+        name: Имя каталога.
+        base_scenario: Путь к базовому сценарию относительно папки.
+        ids: (N,) идентификаторы.
+        kinds: (N,) коды типов KINDS.
+        states: (N, 6) ECI, м и м/с.
+        params: (N, 3) mass_kg, area_m2, cd.
+        names: Имена отдельных объектов.
+        source: Происхождение данных.
+    """
+    directory = pathlib.Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    np.save(directory / "ids.npy", np.asarray(ids, dtype=np.int64))
+    np.save(directory / "kinds.npy", np.asarray(kinds, dtype=np.int8))
+    np.save(directory / "states.npy", np.asarray(states, dtype=np.float64))
+    if params is not None:
+        np.save(directory / "params.npy", np.asarray(params, dtype=float))
+    meta = {"schema_version": 1, "name": name, "base_scenario": base_scenario,
+            "synthetic": True, "source": source, "count": len(ids),
+            "names": {str(k): v for k, v in (names or {}).items()}}
+    (directory / "meta.json").write_text(
+        json.dumps(meta, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8")
+
+
+def load_catalog(directory: str | pathlib.Path) -> Catalog:
+    """Читает каталог; states и params открываются через mmap.
+
+    Args:
+        directory: Папка с meta.json и массивами .npy.
+
+    Returns:
+        Каталог с базовым сценарием.
+
+    Raises:
+        ValueError: Неверная структура.
+        OSError: Файлы недоступны.
+    """
+    directory = pathlib.Path(directory)
+    meta = json.loads((directory / "meta.json").read_text(encoding="utf-8"))
+    if meta.get("schema_version") != 1:
+        raise ValueError("schema_version каталога должен быть 1")
+    params_path = directory / "params.npy"
+    return Catalog(
+        meta["name"], load_scenario(directory / meta["base_scenario"]),
+        np.load(directory / "ids.npy"), np.load(directory / "kinds.npy"),
+        np.load(directory / "states.npy", mmap_mode="r"),
+        np.load(params_path, mmap_mode="r") if params_path.exists() else None,
+        {int(k): v for k, v in meta.get("names", {}).items()},
+        meta.get("source", ""),
+    )
+
+
+def _approach(item: models.Approach | None) -> dict[str, float] | None:
+    """Сближение для JSON.
+
+    Args:
+        item: Сближение или None.
+
+    Returns:
+        Словарь полей или None.
+    """
+    return dataclasses.asdict(item) if item else None
+
+
+def _impulse(item: models.Impulse | None) -> dict[str, Any] | None:
+    """Импульс для JSON.
+
+    Args:
+        item: Импульс или None.
+
+    Returns:
+        Словарь с t_s, dv_eci_mps, dv_mps или None.
+    """
+    if item is None:
+        return None
+    return {"t_s": item.t_s, "dv_eci_mps": item.dv_eci_mps.tolist(),
+            "dv_mps": item.dv_mps}
+
+
+def report(catalog: Catalog, result: FleetResult) -> dict[str, Any]:
+    """Отчёт для экспорта JSON.
+
+    Args:
+        catalog: Исходный каталог.
+        result: Результат select_maneuver.
+
+    Returns:
+        Словарь, сериализуемый json.dumps.
+    """
+    base = catalog.base
+    return {
+        "catalog": catalog.name, "epoch": base.epoch.isoformat(),
+        "frame": base.frame, "horizon_s": base.horizon_s,
+        "safe_distance_m": base.safe_distance_m,
+        "forces": dataclasses.asdict(base.forces),
+        "screening": (dataclasses.asdict(result.stats)
+                      if result.stats else None),
+        "status": result.status.value, "best": _impulse(result.best),
+        "naive_threats_only": _impulse(result.naive),
+        "threats": list(result.threats),
+        "neighbors": [{
+            "name": row.name, "kind": row.kind,
+            # Для незамкнутой орбиты границы не определены: null, не NaN.
+            "band_km": [x if math.isfinite(x) else None
+                        for x in row.band_km],
+            "before": _approach(row.before), "after": _approach(row.after),
+        } for row in result.rows],
+        "candidates": [{
+            "impulse": _impulse(check.impulse), "rtn_mps": (
+                list(check.rtn_mps) if check.rtn_mps else None),
+            "admissible": check.admissible, "worst": check.worst_name,
+            "worst_approach": _approach(check.worst), "reason": check.reason,
+        } for check in result.checks],
+        "message": result.message,
+    }

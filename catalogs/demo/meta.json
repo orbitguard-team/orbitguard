@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "name": "demo-23",
+  "base_scenario": "../../scenarios/dangerous_feasible.json",
+  "synthetic": true,
+  "source": "Синтетический каталог прототипа: tools/build_catalog.py, N=20, seed=2026, центральное поле.",
+  "count": 23,
+  "names": {
+    "90001": "Фрагмент i=82.6° №1 (главная угроза)",
+    "90101": "Активный спутник SSO-2 (ловушка)",
+    "90102": "Активный спутник SSO-3 (ловушка)"
+  }
+}
