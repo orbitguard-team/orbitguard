@@ -2,6 +2,10 @@
 
 import json
 from pathlib import Path
+from runpy import run_path
+from types import SimpleNamespace
+
+import numpy as np
 
 import pytest
 
@@ -46,6 +50,8 @@ def test_calculated_scenarios(app, name, status, has_maneuver):
         json.loads(chart.proto.spec) for chart in app.get("plotly_chart")
     ]
     assert positions["layout"]["scene"]["aspectmode"] == "data"
+    names = {trace.get("name") for trace in positions["data"]}
+    assert {"Земля", "Луна", "Спутник (масштаб увеличен)"} <= names
     assert any(trace["name"] == "Импульс" for trace in positions["data"]) is (
         has_maneuver
     )
@@ -83,3 +89,17 @@ def test_settings_clear_old_result_and_report_errors(app):
     app.button[0].click().run()
     assert "Проверьте настройки" in app.error[0].value
     assert not app.get("plotly_chart")
+
+
+@pytest.mark.parametrize("velocity", ([0, 0, 0], [5.0, 0, 0]))
+def test_satellite_model_without_tangential_velocity(velocity):
+    """Модель спутника строится и при нулевой касательной скорости."""
+    go = pytest.importorskip("plotly.graph_objects")
+    pytest.importorskip("streamlit")
+    module = run_path(str(APP))
+    state = np.array([7e6, 0, 0, *velocity], dtype=float)
+    trajectory = SimpleNamespace(state_at=lambda _t_s: state)
+    figure = go.Figure()
+    module["_add_satellite"](figure, trajectory, 0.0)
+    for trace in figure.data:
+        assert np.isfinite([trace.x, trace.y, trace.z]).all()
