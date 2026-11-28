@@ -1,6 +1,7 @@
 """Интерфейс расчёта сближений и импульсных манёвров OrbitGuard."""
 
 from dataclasses import dataclass, replace
+from datetime import datetime
 from pathlib import Path
 from time import perf_counter
 
@@ -9,6 +10,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from orbitguard import models
+from orbitguard.constants import EARTH_RADIUS_M
 from orbitguard.maneuver import build_rtn_candidates, search_maneuver
 from orbitguard.metrics import export_result_json, summarize
 from orbitguard.propagation import propagate
@@ -26,6 +28,24 @@ TIME_SAMPLES = 3
 BUDGET_FRACTIONS = np.array([0.2, 0.5, 1.0])
 DIRECTIONS_RTN = ([0, 1, 0], [0, -1, 0])
 METERS_PER_KM = 1000
+
+# Оформление 3D-сцены. Значения ниже только для картинки и в расчёт не входят.
+LAND_MASK = Path(__file__).resolve().parent / "assets" / "earth_land_2deg.txt"
+SECONDS_PER_DAY = 86_400
+JD_UNIX_EPOCH = 2_440_587.5  # юлианская дата 1970-01-01T00:00Z
+JD_J2000 = 2_451_545.0
+OBLIQUITY_DEG = 23.439_291  # наклон эклиптики J2000
+MOON_RADIUS_KM = 1_737.4
+MOON_PERIOD_DAYS = 27.32  # сидерический месяц
+# Земля: океан, мелководье, суша, пустыня, лёд.
+EARTH_COLORS = (
+    (0.0, "#0a2a66"), (0.42, "#1f6fb2"), (0.5, "#2f6b34"),
+    (0.75, "#b39a62"), (0.9, "#dfe6ee"), (1.0, "#ffffff"),
+)
+MOON_COLORS = ((0.0, "#6b6b6b"), (1.0, "#d9d9d9"))
+# Условная модель спутника: корпус и две панели, км (масштаб увеличен).
+SATELLITE_BODY_KM = 200.0
+SATELLITE_PANEL_KM = (700.0, 220.0)
 
 
 @dataclass(frozen=True)
@@ -128,7 +148,7 @@ def _add_path(
 
 def _add_marker(
     figure: go.Figure, trajectory: models.Trajectory, time_s: float,
-    name: str,
+    name: str, color: str,
 ) -> None:
     """Рисует точку на траектории в момент расчётного события.
 
@@ -137,11 +157,12 @@ def _add_marker(
         trajectory: Траектория в СИ.
         time_s: Момент события в секундах от эпохи.
         name: Название маркера.
+        color: Цвет маркера.
     """
     x, y, z = trajectory.state_at(time_s)[:3] / METERS_PER_KM
     figure.add_scatter3d(
         x=[x], y=[y], z=[z], mode="markers", name=name,
-        text=[f"t = {time_s:.3f} с"],
+        text=[f"t = {time_s:.3f} с"], marker={"color": color, "size": 6},
         hovertemplate="%{text}<extra>%{fullData.name}</extra>",
     )
 
@@ -179,6 +200,246 @@ def _add_distance(
     )
 
 
+def _julian_date(epoch: datetime) -> float:
+    """Переводит момент UTC в юлианскую дату.
+
+    Args:
+        epoch: Момент с часовым поясом UTC.
+
+    Returns:
+        Юлианская дата в сутках.
+    """
+    return epoch.timestamp() / SECONDS_PER_DAY + JD_UNIX_EPOCH
+
+
+def _sphere(
+    radius_km: float, center_km: np.ndarray, rotation_rad: float = 0.0,
+    steps: tuple[int, int] = (91, 181),
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Строит сетку сферы по широте и долготе.
+
+    Args:
+        radius_km: Радиус сферы, км.
+        center_km: Центр сферы в ECI, км.
+        rotation_rad: Поворот нулевого меридиана вокруг оси Z, рад.
+        steps: Число узлов по широте (от +90°) и долготе (от −180°).
+
+    Returns:
+        Координаты X, Y, Z узлов, их широта и долгота в радианах.
+    """
+    lat, lon = np.meshgrid(
+        np.linspace(np.pi / 2, -np.pi / 2, steps[0]),
+        np.linspace(-np.pi, np.pi, steps[1]), indexing="ij",
+    )
+    azimuth = lon + rotation_rad
+    x = center_km[0] + radius_km * np.cos(lat) * np.cos(azimuth)
+    y = center_km[1] + radius_km * np.cos(lat) * np.sin(azimuth)
+    z = center_km[2] + radius_km * np.sin(lat)
+    return x, y, z, lat, lon
+
+
+def _land_fraction() -> np.ndarray | None:
+    """Читает маску суши 2°×2° и переносит её в узлы сетки сферы.
+
+    Returns:
+        Доля суши в узлах 91×181 или None, если файла маски нет.
+    """
+    try:
+        rows = LAND_MASK.read_text(encoding="ascii").split()
+    except OSError:
+        return None
+    cells = np.array([[char == "#" for char in row] for row in rows], float)
+    if cells.shape != (90, 180):
+        return None
+    # Узел лежит между четырьмя ячейками; по долготе маска замкнута.
+    cells = np.pad(cells, ((1, 1), (0, 0)), mode="edge")
+    cells = np.concatenate([cells[:, -1:], cells, cells[:, :1]], axis=1)
+    return (
+        cells[:-1, :-1] + cells[1:, :-1] + cells[:-1, 1:] + cells[1:, 1:]
+    ) / 4
+
+
+def _add_earth(figure: go.Figure, epoch: datetime) -> None:
+    """Рисует Землю с материками, повёрнутую на звёздное время эпохи.
+
+    Args:
+        figure: Пространственный график в километрах.
+        epoch: Эпоха сценария в UTC.
+    """
+    # Среднее гринвичское звёздное время, IAU 1982 (точность ~0.1 с).
+    gmst = np.radians((280.460_618_37 + 360.985_647_366_29 * (
+        _julian_date(epoch) - JD_J2000)) % 360)
+    radius = EARTH_RADIUS_M / METERS_PER_KM
+    x, y, z, lat, _ = _sphere(radius, np.zeros(3), gmst)
+    land = _land_fraction()
+    if land is None:
+        land = np.zeros_like(lat)
+    latitude = np.abs(np.degrees(lat))
+    desert = np.exp(-((latitude - 25) / 9) ** 2)
+    color = np.where(land >= 0.5, 0.52 + 0.24 * desert, 0.42 * land)
+    color = np.where(
+        (latitude > 80) | ((latitude > 68) & (land >= 0.5)), 1.0, color,
+    )
+    figure.add_surface(
+        x=x, y=y, z=z, surfacecolor=color, cmin=0, cmax=1,
+        colorscale=EARTH_COLORS, showscale=False, name="Земля",
+        hoverinfo="skip", showlegend=True,
+        lighting={"ambient": 0.55, "diffuse": 0.8, "specular": 0.15},
+    )
+    x, y, z, _, _ = _sphere(radius + 120, np.zeros(3), steps=(31, 61))
+    figure.add_surface(
+        x=x, y=y, z=z, surfacecolor=np.zeros_like(x),
+        colorscale=((0, "#7dd3fc"), (1, "#7dd3fc")), showscale=False,
+        opacity=0.12, hoverinfo="skip", name="Атмосфера", showlegend=False,
+    )
+
+
+def _moon_position_km(jd: np.ndarray) -> np.ndarray:
+    """Оценивает положение Луны в ECI по главным членам теории движения.
+
+    Точность порядка 0.1° и сотен километров: только для картинки.
+
+    Args:
+        jd: Юлианские даты.
+
+    Returns:
+        Координаты Луны в км, массив формы (3, N).
+    """
+    centuries = (np.atleast_1d(jd) - JD_J2000) / 36_525
+    mean_lon, anomaly, sun_anomaly, node, elong = np.radians([
+        218.316_17 + 481_267.880_88 * centuries,
+        134.962_92 + 477_198.867_53 * centuries,
+        357.525_43 + 35_999.049_44 * centuries,
+        93.272_83 + 483_202.018_73 * centuries,
+        297.850_27 + 445_267.111_35 * centuries,
+    ])
+    arcsec = np.radians(1 / 3600)
+    lon = mean_lon + arcsec * (
+        22_640 * np.sin(anomaly) + 769 * np.sin(2 * anomaly)
+        - 4_586 * np.sin(anomaly - 2 * elong) + 2_370 * np.sin(2 * elong)
+        - 668 * np.sin(sun_anomaly) - 412 * np.sin(2 * node)
+    )
+    lat = arcsec * (
+        18_520 * np.sin(node + lon - mean_lon)
+        - 526 * np.sin(node - 2 * elong)
+    )
+    distance = (
+        385_000 - 20_905 * np.cos(anomaly)
+        - 3_699 * np.cos(2 * elong - anomaly) - 2_956 * np.cos(2 * elong)
+    )
+    ecliptic = distance * np.array([
+        np.cos(lat) * np.cos(lon), np.cos(lat) * np.sin(lon), np.sin(lat),
+    ])
+    tilt = np.radians(OBLIQUITY_DEG)
+    return np.array([
+        ecliptic[0],
+        np.cos(tilt) * ecliptic[1] - np.sin(tilt) * ecliptic[2],
+        np.sin(tilt) * ecliptic[1] + np.cos(tilt) * ecliptic[2],
+    ])
+
+
+def _add_moon(figure: go.Figure, epoch: datetime) -> None:
+    """Рисует Луну на эпоху и её орбиту; по умолчанию они скрыты.
+
+    Args:
+        figure: Пространственный график в километрах.
+        epoch: Эпоха сценария в UTC.
+    """
+    jd = _julian_date(epoch)
+    center = _moon_position_km(jd)[:, 0]
+    x, y, z, lat, lon = _sphere(MOON_RADIUS_KM, center, steps=(31, 61))
+    # Пятна «морей» — гладкий узор, а не карта Луны.
+    color = 0.6 + 0.2 * np.sin(3 * lon) * np.cos(2 * lat) + 0.1 * np.sin(lat)
+    figure.add_surface(
+        x=x, y=y, z=z, surfacecolor=color, cmin=0, cmax=1,
+        colorscale=MOON_COLORS, showscale=False, name="Луна",
+        hoverinfo="name", showlegend=True, visible=False, meta="moon",
+    )
+    orbit = _moon_position_km(
+        jd + np.linspace(-0.5, 0.5, 241) * MOON_PERIOD_DAYS,
+    )
+    figure.add_scatter3d(
+        x=orbit[0], y=orbit[1], z=orbit[2], mode="lines",
+        name="Орбита Луны", visible=False, meta="moon", hoverinfo="skip",
+        line={"color": "#9ca3af", "dash": "dot"},
+    )
+    # В истинном масштабе Луна размером в пару пикселей, поэтому есть метка.
+    figure.add_scatter3d(
+        x=[center[0]], y=[center[1]], z=[center[2]], mode="markers+text",
+        name="Луна на эпоху", text=["Луна"], textposition="top center",
+        visible=False, meta="moon", showlegend=False,
+        marker={"color": "#d1d5db", "size": 6},
+        hovertemplate=(
+            f"{np.linalg.norm(center):,.0f} км от Земли<extra>Луна</extra>"
+        ).replace(",", " "),
+    )
+
+
+def _add_satellite(
+    figure: go.Figure, trajectory: models.Trajectory, time_s: float,
+) -> None:
+    """Рисует условную модель спутника, ориентированную по орбите.
+
+    Модель сильно увеличена, иначе на масштабе Земли её не видно.
+
+    Args:
+        figure: Пространственный график в километрах.
+        trajectory: Траектория спутника в СИ.
+        time_s: Момент в секундах от эпохи.
+    """
+    state = trajectory.state_at(time_s)
+    center = state[:3] / METERS_PER_KM
+    radial = center / np.linalg.norm(center)
+    along = state[3:] - np.dot(state[3:], radial) * radial
+    along /= np.linalg.norm(along)
+    normal = np.cross(radial, along)
+    half = SATELLITE_BODY_KM / 2
+    corners = np.array([
+        center + half * (a * radial + b * along + c * normal)
+        for a in (-1, 1) for b in (-1, 1) for c in (-1, 1)
+    ])
+    span, width = SATELLITE_PANEL_KM
+    panels = np.array([
+        center + side * (half + reach) * normal + edge * width / 2 * along
+        for side in (-1, 1) for reach in (0, span) for edge in (-1, 1)
+    ])
+    hover = f"t = {time_s:.0f} с<extra>Спутник</extra>"
+    figure.add_mesh3d(
+        x=corners[:, 0], y=corners[:, 1], z=corners[:, 2],
+        i=[0, 0, 4, 4, 0, 0, 2, 2, 0, 0, 1, 1],
+        j=[1, 3, 5, 7, 1, 5, 3, 7, 2, 6, 3, 7],
+        k=[3, 2, 7, 6, 5, 4, 7, 6, 6, 4, 7, 5],
+        color="#d4a72c", flatshading=True, name="Спутник (масштаб увеличен)",
+        showlegend=True, legendgroup="satellite", hovertemplate=hover,
+    )
+    figure.add_mesh3d(
+        x=panels[:, 0], y=panels[:, 1], z=panels[:, 2],
+        i=[0, 1, 4, 5], j=[1, 3, 5, 7], k=[2, 2, 6, 6],
+        color="#1d4ed8", flatshading=True, name="Солнечные панели",
+        showlegend=False, legendgroup="satellite", hovertemplate=hover,
+    )
+
+
+def _add_view_buttons(figure: go.Figure) -> None:
+    """Добавляет переключатель масштаба: орбита спутника или Земля–Луна.
+
+    Args:
+        figure: Пространственный график со всеми рядами.
+    """
+    near = [trace.meta != "moon" for trace in figure.data]
+    figure.update_layout(updatemenus=[{
+        "type": "buttons", "direction": "right", "x": 0, "y": 1.08,
+        "xanchor": "left", "showactive": True, "bgcolor": "#e5e7eb",
+        "font": {"color": "#111827"},
+        "buttons": [
+            {"label": "Орбита спутника", "method": "restyle",
+             "args": [{"visible": near}]},
+            {"label": "Земля и Луна", "method": "restyle",
+             "args": [{"visible": [True] * len(near)}]},
+        ],
+    }])
+
+
 def show_charts(run: Run) -> None:
     """Строит графики рассчитанных траекторий и расстояния.
 
@@ -190,10 +451,13 @@ def show_charts(run: Run) -> None:
         return
     positions = go.Figure()
     distances = go.Figure()
+    _add_earth(positions, run.scenario.epoch)
+    _add_moon(positions, run.scenario.epoch)
     _add_path(positions, run.debris, run.scenario.debris.name, "#f59e0b")
     _add_path(positions, run.before, "Спутник до манёвра", "#38bdf8")
     _add_marker(
         positions, run.before, result.before.closest.t_s, "Сближение до",
+        "#ef4444",
     )
     _add_distance(
         distances, run.before, run.debris, result.before.closest,
@@ -203,8 +467,11 @@ def show_charts(run: Run) -> None:
         _add_path(positions, run.after, "Спутник после манёвра", "#34d399")
         _add_marker(
             positions, run.after, result.after.closest.t_s, "Сближение после",
+            "#a78bfa",
         )
-        _add_marker(positions, run.after, result.best.t_s, "Импульс")
+        _add_marker(
+            positions, run.after, result.best.t_s, "Импульс", "#facc15",
+        )
         _add_distance(
             distances, run.after, run.debris, result.after.closest,
             "После манёвра", "#34d399",
@@ -213,7 +480,9 @@ def show_charts(run: Run) -> None:
             x=result.best.t_s, line_dash="dot", annotation_text="Импульс",
         )
 
-    positions.update_layout(scene={
+    _add_satellite(positions, run.after or run.before, 0.0)
+    _add_view_buttons(positions)
+    positions.update_layout(height=640, scene={
         "xaxis_title": "X, км", "yaxis_title": "Y, км",
         "zaxis_title": "Z, км", "aspectmode": "data",
     })

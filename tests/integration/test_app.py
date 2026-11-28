@@ -46,6 +46,8 @@ def test_calculated_scenarios(app, name, status, has_maneuver):
         json.loads(chart.proto.spec) for chart in app.get("plotly_chart")
     ]
     assert positions["layout"]["scene"]["aspectmode"] == "data"
+    names = {trace.get("name") for trace in positions["data"]}
+    assert {"Земля", "Луна", "Спутник (масштаб увеличен)"} <= names
     assert any(trace["name"] == "Импульс" for trace in positions["data"]) is (
         has_maneuver
     )
