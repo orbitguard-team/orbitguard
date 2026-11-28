@@ -227,8 +227,9 @@ def _distance_figure(
         ),
         yaxis={"title": "Расстояние между объектами, м",
                "range": [0, 2.6 * scale]},
-        legend={"orientation": "h"}, height=425,
-        margin={"l": 5, "r": 16, "t": 20, "b": 10},
+        legend={"orientation": "h", "y": 1.02, "yanchor": "bottom"},
+        height=425,
+        margin={"l": 5, "r": 16, "t": 50, "b": 10},
     )
     return figure
 
