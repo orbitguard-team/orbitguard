@@ -293,3 +293,31 @@ def test_late_impulse_new_conjunction_rejected(dangerous_base):
     check = result.checks[0]
     assert check.worst_name == "Объект 1"
     assert check.reason == "Новое сближение с соседом"
+
+
+def test_open_orbit_goes_to_precise_check(dangerous_base):
+    """Регрессия из ревью #39: незамкнутая орбита не даёт already_safe."""
+    sat = dangerous_base.satellite.state0
+    radial = sat[:3] / np.linalg.norm(sat[:3])
+    position = sat[:3] + 100.0 * radial
+    along = sat[3:] - (sat[3:] @ radial) * radial
+    along /= np.linalg.norm(along)
+    escape = math.sqrt(2 * MU_EARTH_M3_S2 / np.linalg.norm(position))
+    state = np.concatenate((position, (escape + 30.0) * along))
+    result = catalog.select_maneuver(_catalog(state[None], dangerous_base),
+                                     candidates=[])
+    assert result.stats.open_orbits == 1
+    assert result.status is models.Status.NO_FEASIBLE_CANDIDATE
+    assert result.threats == ("Объект 0",)
+    assert result.rows[0].before.distance_m < dangerous_base.safe_distance_m
+
+
+def test_candidate_after_horizon_rejected(dangerous_base):
+    """Регрессия из ревью #39: импульс после горизонта не роняет расчёт."""
+    cat = _catalog(np.array([dangerous_base.debris.state0]), dangerous_base)
+    late = models.Impulse(dangerous_base.horizon_s + 1.0, [0.0, 0.1, 0.0])
+    result = catalog.select_maneuver(cat, candidates=[late])
+    check = result.checks[0]
+    assert check.reason == "Время импульса вне окна манёвра"
+    assert check.rtn_mps is None
+    assert catalog.report(cat, result)["candidates"][0]["rtn_mps"] is None

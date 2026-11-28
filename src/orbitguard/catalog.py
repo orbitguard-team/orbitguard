@@ -29,6 +29,7 @@
 
 import dataclasses
 import json
+import math
 import pathlib
 from collections.abc import Sequence
 from typing import Any
@@ -150,7 +151,7 @@ class CandidateCheck:
 
     impulse: models.Impulse
     admissible: bool
-    rtn_mps: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    rtn_mps: tuple[float, float, float] | None = None
     worst_name: str = ""
     worst: models.Approach | None = None
     reason: str = ""
@@ -335,6 +336,10 @@ def screen(catalog: Catalog, tracks: np.ndarray, times_s: np.ndarray,
                             dtype=float)
         bands = altitude_bands_m(states)
         closed = np.isfinite(bands).all(axis=1)
+        # Незамкнутые орбиты Кеплер-скрининг не покрывает: сразу в RK45.
+        for local in np.flatnonzero(~closed):
+            for found in flagged:
+                found[start + int(local)] = math.nan
         open_orbits += int((~closed).sum())
         mask = closed & (bands[:, 0] <= high) & (bands[:, 1] >= low)
         index = np.flatnonzero(mask)
@@ -412,9 +417,11 @@ def select_maneuver(  # pylint: disable=too-many-locals,too-many-branches
                 satellites.append(track(base.satellite, (impulse,)))
             except models.PropagationError as exc:
                 reason = f"Сбой распространения: {exc}"
+        inside = 0.0 <= impulse.t_s <= base.horizon_s
         checks.append(CandidateCheck(
-            impulse, False, rtn_components(nominal, impulse), reason=reason)
-            if reason else None)
+            impulse, False,
+            rtn_components(nominal, impulse) if inside else None,
+            reason=reason) if reason else None)
 
     count = max(2, int(np.ceil(base.horizon_s / SCREEN_STEP_S)) + 1)
     times = np.linspace(0.0, base.horizon_s, count)
@@ -633,7 +640,8 @@ def report(catalog: Catalog, result: FleetResult) -> dict[str, Any]:
             "before": _approach(row.before), "after": _approach(row.after),
         } for row in result.rows],
         "candidates": [{
-            "impulse": _impulse(check.impulse), "rtn_mps": list(check.rtn_mps),
+            "impulse": _impulse(check.impulse), "rtn_mps": (
+                list(check.rtn_mps) if check.rtn_mps else None),
             "admissible": check.admissible, "worst": check.worst_name,
             "worst_approach": _approach(check.worst), "reason": check.reason,
         } for check in result.checks],

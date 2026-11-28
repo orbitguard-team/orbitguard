@@ -4,6 +4,7 @@
 """
 
 import json
+import math
 from pathlib import Path
 
 import streamlit as st
@@ -46,7 +47,8 @@ def _fmt_impulse(impulse: models.Impulse | None,
     """
     if impulse is None:
         return "—"
-    along = next((c.rtn_mps[1] for c in checks if c.impulse is impulse), None)
+    along = next((c.rtn_mps[1] for c in checks
+                  if c.impulse is impulse and c.rtn_mps), None)
     sign = "" if along is None else (" +T" if along > 0 else " −T")
     return f"{impulse.dv_mps:.3f} м/с{sign} при t = {impulse.t_s:g} с"
 
@@ -108,7 +110,9 @@ def show_catalog() -> None:
     st.dataframe([{
         "Объект": row.name,
         "Тип": KIND_LABELS.get(row.kind, row.kind),
-        "Высоты, км": f"{row.band_km[0]:,.0f}–{row.band_km[1]:,.0f}",
+        "Высоты, км": (
+            f"{row.band_km[0]:,.0f}–{row.band_km[1]:,.0f}"
+            if all(map(math.isfinite, row.band_km)) else "незамкнутая"),
         "Минимум до": _fmt_m(row.before, radius),
         "Минимум после": _fmt_m(row.after, radius),
     } for row in result.rows], hide_index=True)
