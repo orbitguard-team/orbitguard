@@ -46,6 +46,15 @@ def test_calculated_scenarios(app, name, status, has_maneuver):
     assert (run.result.best is not None) is has_maneuver
     assert bool(app.success) is (status != "no_feasible_candidate")
     assert bool(app.warning) is (status == "no_feasible_candidate")
+    if status == "no_feasible_candidate":
+        best = max(
+            item.after.closest.distance_m for item in run.result.candidates
+            if item.after is not None
+        )
+        assert any(
+            f"{best:.2f} м" in message.value for message in app.info
+        )
+        assert run.result.after is None
     distances, close_view, positions = [
         json.loads(chart.proto.spec) for chart in app.get("plotly_chart")
     ]
@@ -114,3 +123,31 @@ def test_satellite_model_without_tangential_velocity(velocity):
     module["_add_satellite"](figure, trajectory, 0.0)
     for trace in figure.data:
         assert np.isfinite([trace.x, trace.y, trace.z]).all()
+
+
+def test_trial_budget_preserves_original_result(app):
+    """Подбирает вариант с большим лимитом отдельным расчётом."""
+    app.selectbox[0].select("Опасное сближение").run()
+    app.number_input(key="dangerous_feasible-budget").set_value(0.0)
+    app.button[0].click().run()
+    original = app.session_state["run"]
+    assert original.result.status.value == "no_feasible_candidate"
+
+    trial_field = next(
+        field for field in app.number_input if "Пробный лимит" in field.label
+    )
+    trial_field.set_value(0.5)
+    trial_button = next(
+        button for button in app.button if button.label == "Проверить лимит"
+    )
+    trial_button.click().run()
+
+    assert not app.exception
+    assert app.session_state["run"] is original
+    budget, result = app.session_state["budget_trial"]
+    assert budget == 0.5 and result.status.value == "feasible"
+    assert result.best.dv_mps > original.scenario.limits.dv_max_mps
+    assert result.after.accepted
+    assert not app.success
+    app.number_input(key="dangerous_feasible-budget").set_value(0.2).run()
+    assert "budget_trial" not in app.session_state
