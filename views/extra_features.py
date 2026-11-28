@@ -130,15 +130,22 @@ def _candidate_distance(check: fleet.CandidateCheck,
     return check.worst.distance_m if check.worst is not None else radius_m
 
 
-def _candidate_summary(check: fleet.CandidateCheck, radius_m: float) -> str:
-    """Короткие характеристики варианта для карточки."""
-    return (f"{check.impulse.dv_mps:.3f} м/с · {_when(check.impulse.t_s)} · "
-            f"ближайший объект: {_distance(check.worst, radius_m)}")
+def _candidate_summary(check: fleet.CandidateCheck, radius_m: float,
+                       threshold_m: float) -> str:
+    """Краткое сравнение варианта по Δv, времени и запасу дистанции."""
+    distance = _distance(check.worst, radius_m)
+    if check.worst is None:
+        margin = f"> {_num(radius_m - threshold_m)} м"
+    else:
+        margin_value = check.worst.distance_m - threshold_m
+        margin = f"{margin_value:+,.0f} м".replace(",", " ")
+    return (f"Δv {check.impulse.dv_mps:.3f} м/с · "
+            f"расстояние {distance} · запас {margin}")
 
 
 def _decision(result: fleet.FleetResult, threshold_m: float,
               radius_m: float) -> None:
-    """Показывает рекомендацию и две понятные альтернативы."""
+    """Показывает итог и несколько показательных вариантов."""
     status = models.Status
     by_impulse = {id(check.impulse): check for check in result.checks}
     if result.status is status.ALREADY_SAFE:
@@ -148,6 +155,7 @@ def _decision(result: fleet.FleetResult, threshold_m: float,
     if result.status is status.PROPAGATION_FAILED:
         st.error(result.message)
         return
+
     threats = ", ".join(f"«{name}»" for name in result.threats)
     st.markdown(f"**Опасное сближение:** {threats} подходит ближе "
                 f"заданного порога {_num(threshold_m)} м.")
@@ -157,59 +165,91 @@ def _decision(result: fleet.FleetResult, threshold_m: float,
                       key=lambda check: _candidate_distance(check, radius_m),
                       default=None)
         if closest is not None:
-            st.info("Ближайший к решению проверенный вариант всё ещё "
-                    f"опасен: {_candidate_summary(closest, radius_m)}.")
+            st.info("Ближайший к решению вариант всё ещё опасен: "
+                    f"{_candidate_summary(closest, radius_m, threshold_m)}.")
         return
 
     best = by_impulse[id(result.best)]
     st.success(
         f"Рекомендуем: {_direction(best)} на "
         f"{result.best.dv_mps:.3f} м/с, {_when(result.best.t_s)}. "
-        f"Ближайший объект после манёвра: "
-        f"{_distance(best.worst, radius_m)}."
+        f"Ближайший объект после манёвра: {_distance(best.worst, radius_m)}."
+    )
+    st.caption(
+        "Программа сначала отбирает варианты, выдерживающие порог, затем "
+        "выбирает наименьшую Δv среди проверенных. Δv — величина изменения "
+        "скорости, не цена в рублях."
     )
 
     best_distance = _candidate_distance(best, radius_m)
-    cheaper = max(
-        (check for check in result.checks
-         if not check.admissible and check.impulse.dv_mps < result.best.dv_mps),
-        key=lambda check: check.impulse.dv_mps, default=None)
-    safer = max(
-        (check for check in result.checks
-         if check.admissible
-         and check.impulse.dv_mps > result.best.dv_mps
-         and check.worst is not None
-         and check.worst.distance_m > best_distance),
-        key=lambda check: check.worst.distance_m, default=None)
+    alternatives = [
+        check for check in result.checks
+        if check.admissible and check.impulse is not result.best
+    ]
+    more_clearance = max(
+        (check for check in alternatives
+         if _candidate_distance(check, radius_m) > best_distance),
+        key=lambda check: (
+            _candidate_distance(check, radius_m),
+            -check.impulse.dv_mps,
+        ),
+        default=None,
+    )
+    excluded = {id(best.impulse)}
+    if more_clearance is not None:
+        excluded.add(id(more_clearance.impulse))
+    later_or_earlier = min(
+        (check for check in alternatives
+         if id(check.impulse) not in excluded
+         and abs(check.impulse.t_s - result.best.t_s) >= 15 * 60),
+        key=lambda check: (
+            check.impulse.dv_mps,
+            -_candidate_distance(check, radius_m),
+            check.impulse.t_s,
+        ),
+        default=None,
+    )
 
     columns = st.columns(3)
-    with columns[0]:
-        with st.container(border=True):
-            st.markdown("**Выбранный вариант**")
-            st.metric("Поправка скорости", f"{result.best.dv_mps:.3f} м/с")
-            st.caption(f"{_direction(best)} · {_when(result.best.t_s)}")
-            st.caption(f"Ближайший объект: {_distance(best.worst, radius_m)}")
-    with columns[1]:
-        with st.container(border=True):
-            st.markdown("**Дешевле, но опасно**")
-            if cheaper is None:
-                st.caption("Проверенного более дешёвого опасного варианта нет.")
-            else:
-                reason = (
-                    "Исходное опасное сближение остаётся."
-                    if "Исходная угроза" in cheaper.reason
-                    else "Появляется новое опасное сближение."
+    options = [
+        ("Рекомендуемый", best, "Минимальная Δv среди безопасных вариантов."),
+        ("Больше запас", more_clearance,
+         "Расстояние больше, но потребуется большая Δv."),
+        ("Другой момент", later_or_earlier,
+         "Безопасный вариант с манёвром в другое время."),
+    ]
+    for column, (title, check, note) in zip(columns, options):
+        with column:
+            with st.container(border=True):
+                st.markdown(f"**{title}**")
+                if check is None:
+                    st.caption("Такого варианта среди проверенных нет.")
+                    continue
+                if title == "Рекомендуемый":
+                    st.success(_candidate_summary(
+                        check, radius_m, threshold_m))
+                else:
+                    st.info(_candidate_summary(
+                        check, radius_m, threshold_m))
+                st.caption(
+                    f"{_direction(check)} · {_when(check.impulse.t_s)}. {note}"
                 )
-                st.error(_candidate_summary(cheaper, radius_m))
-                st.caption(reason)
-    with columns[2]:
-        with st.container(border=True):
-            st.markdown("**Больше расстояние, дороже**")
-            if safer is None:
-                st.caption("Среди проверенных вариантов такого нет.")
-            else:
-                st.info(_candidate_summary(safer, radius_m))
-                st.caption("Расстояние больше, но нужна большая поправка скорости.")
+
+    cheaper = max(
+        (check for check in result.checks
+         if not check.admissible
+         and check.impulse.dv_mps < result.best.dv_mps),
+        key=lambda check: check.impulse.dv_mps, default=None)
+    if cheaper is not None:
+        reason = (
+            "Исходная угроза остаётся."
+            if "Исходная угроза" in cheaper.reason
+            else "Возникает новое опасное сближение."
+        )
+        st.warning(
+            f"Более дешёвый вариант не подошёл: "
+            f"{_candidate_summary(cheaper, radius_m, threshold_m)}. {reason}"
+        )
 
     naive = result.naive
     if naive is not None and naive is not result.best:
@@ -299,24 +339,36 @@ def show_catalog() -> None:
                 f"Все проверенные варианты манёвра · {len(result.checks)}",
                 expanded=False):
             st.caption(
-                "Зелёные строки выдерживают заданный порог. Красные "
-                "оставляют исходную угрозу или создают новое сближение."
+                "Сначала показан выбранный вариант, затем остальные "
+                "безопасные и опасные варианты."
             )
             rows = []
-            for check in sorted(
-                    result.checks,
-                    key=lambda item: (item.impulse.dv_mps, item.impulse.t_s)):
+            ordered = sorted(
+                result.checks,
+                key=lambda check: (
+                    0 if check.impulse is result.best else
+                    1 if check.admissible else 2,
+                    check.impulse.dv_mps,
+                    -_candidate_distance(check, radius),
+                    check.impulse.t_s,
+                ),
+            )
+            for check in ordered:
                 verdict, why = _verdict(check, result.best, threshold)
+                if check.worst is None:
+                    margin = f"> {_num(radius - threshold)} м"
+                else:
+                    margin_value = check.worst.distance_m - threshold
+                    margin = f"{margin_value:+,.0f} м".replace(",", " ")
                 rows.append({
-                    "Результат": verdict,
-                    "Этап поиска": check.stage,
+                    "Итог": verdict,
                     "Δv, м/с": f"{check.impulse.dv_mps:.3f}",
-                    "Направление": _direction(check),
                     "Когда": _when(check.impulse.t_s),
-                    "Ближайший объект": (
-                        f"{check.worst_name}, {_distance(check.worst, radius)}"
-                        if check.worst_name else _distance(check.worst, radius)),
-                    "Пояснение": why,
+                    "Мин. расстояние": _distance(check.worst, radius),
+                    "Запас к порогу": margin,
+                    "Объект": check.worst_name or "Дальше радиуса проверки",
+                    "Почему": why,
+                    "Этап": check.stage,
                 })
             st.dataframe(
                 rows, hide_index=True,
