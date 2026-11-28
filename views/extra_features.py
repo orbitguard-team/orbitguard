@@ -12,9 +12,6 @@ from orbitguard import catalog as fleet
 from orbitguard import models
 
 CATALOG_PATH = Path(__file__).resolve().parents[1] / "catalogs" / "demo"
-KIND_LABELS = {
-    "debris": "обломок", "satellite": "спутник", "rocket_body": "ступень",
-}
 METERS_PER_KM = 1000
 SECONDS_PER_MINUTE = 60
 INTRO = """
@@ -125,19 +122,50 @@ def _verdict(check: fleet.CandidateCheck, best: models.Impulse | None,
 
 def _candidate_distance(check: fleet.CandidateCheck,
                         radius_m: float) -> float:
-    """Расстояние до ближайшего найденного объекта или радиус отбора."""
+    """Возвращает расстояние до ближайшего объекта или радиус отбора.
+
+    Args:
+        check: Рассчитанный вариант манёвра.
+        radius_m: Радиус точной проверки в метрах.
+
+    Returns:
+        Минимальная дистанция в метрах или радиус, если объект не найден.
+    """
     return check.worst.distance_m if check.worst is not None else radius_m
+
+
+def _margin(approach: models.Approach | None, radius_m: float,
+            threshold_m: float) -> str:
+    """Форматирует запас дистанции до заданного порога.
+
+    Args:
+        approach: Минимальное сближение или None за радиусом проверки.
+        radius_m: Радиус точной проверки в метрах.
+        threshold_m: Минимальная безопасная дистанция в метрах.
+
+    Returns:
+        Запас в метрах или нижняя граница за радиусом проверки.
+    """
+    if approach is None:
+        return f"> {_num(radius_m - threshold_m)} м"
+    margin_value = approach.distance_m - threshold_m
+    return f"{margin_value:+,.0f} м".replace(",", " ")
 
 
 def _candidate_summary(check: fleet.CandidateCheck, radius_m: float,
                        threshold_m: float) -> str:
-    """Краткое сравнение варианта по Δv, времени и запасу дистанции."""
+    """Формирует короткое описание проверенного варианта.
+
+    Args:
+        check: Рассчитанный вариант манёвра.
+        radius_m: Радиус точной проверки в метрах.
+        threshold_m: Минимальная безопасная дистанция в метрах.
+
+    Returns:
+        Δv, ближайшая дистанция и запас до порога в понятном виде.
+    """
     distance = _distance(check.worst, radius_m)
-    if check.worst is None:
-        margin = f"> {_num(radius_m - threshold_m)} м"
-    else:
-        margin_value = check.worst.distance_m - threshold_m
-        margin = f"{margin_value:+,.0f} м".replace(",", " ")
+    margin = _margin(check.worst, radius_m, threshold_m)
     return (f"Δv {check.impulse.dv_mps:.3f} м/с · "
             f"расстояние {distance} · запас {margin}")
 
@@ -248,11 +276,11 @@ def _decision(result: fleet.FleetResult, threshold_m: float,
     if cheaper is not None:
         reason = (
             "Исходная угроза остаётся."
-            if "Исходная угроза" in cheaper.reason
+            if cheaper.worst_name in result.threats
             else "Возникает новое опасное сближение."
         )
         st.warning(
-            f"Более дешёвый вариант не подошёл: "
+            f"Вариант с меньшей поправкой скорости не подошёл: "
             f"{_candidate_summary(cheaper, radius_m, threshold_m)}. {reason}"
         )
 
@@ -264,6 +292,7 @@ def _decision(result: fleet.FleetResult, threshold_m: float,
             f"{naive.dv_mps:.3f} м/с. Но он создаёт сближение с "
             f"«{cheap.worst_name}» на {_num(cheap.worst.distance_m)} м."
         )
+
 
 def _stages(result: fleet.FleetResult) -> None:
     """Сводка двухэтапного поиска.
@@ -305,7 +334,10 @@ def _funnel(stats: fleet.Stats, threats: int) -> None:
 
 def show_catalog() -> None:
     """Прототип скрининга каталога и выбора манёвра."""
-    st.set_page_config(page_title="OrbitGuard · Проверка манёвра", layout="wide")
+    st.set_page_config(
+        page_title="OrbitGuard · Проверка манёвра",
+        layout="wide",
+    )
     st.title("Проверка манёвра среди других объектов")
     st.caption(
         "Сравните варианты изменения скорости и проверьте, не останется ли "
@@ -360,11 +392,7 @@ def show_catalog() -> None:
             )
             for check in ordered:
                 verdict, why = _verdict(check, result.best, threshold)
-                if check.worst is None:
-                    margin = f"> {_num(radius - threshold)} м"
-                else:
-                    margin_value = check.worst.distance_m - threshold
-                    margin = f"{margin_value:+,.0f} м".replace(",", " ")
+                margin = _margin(check.worst, radius, threshold)
                 rows.append({
                     "Итог": verdict,
                     "Δv, м/с": f"{check.impulse.dv_mps:.3f}",
