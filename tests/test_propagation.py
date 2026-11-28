@@ -183,12 +183,18 @@ def test_naive_epoch_and_invalid_impulses_are_rejected():
 
 
 @pytest.mark.parametrize("force", ["j2", "drag", "moon", "sun"])
-def test_unimplemented_force_is_not_silently_ignored(force):
-    with pytest.raises(models.UnsupportedForceError, match=force):
-        propagate(
-            circular_object(), EPOCH, (0, 10),
-            dataclasses.replace(models.ForceModel(), **{force: True}),
-        )
+def test_enabled_force_changes_trajectory(force):
+    """Каждая включённая сила учитывается, а не пропускается молча."""
+    obj = models.SpaceObject(
+        "circle", [RADIUS_M, 0, 0, 0, SPEED_MPS, 0],
+        mass_kg=10.0, area_m2=0.071, cd=2.2,
+    )
+    base = propagate(obj, EPOCH, (0, 600), models.ForceModel())
+    perturbed = propagate(
+        obj, EPOCH, (0, 600),
+        dataclasses.replace(models.ForceModel(), **{force: True}),
+    )
+    assert not np.array_equal(base.states[-1], perturbed.states[-1])
 
 
 def test_falling_object_stops_at_altitude_boundary():

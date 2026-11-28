@@ -340,7 +340,12 @@ def settings(scenario: models.Scenario) -> tuple[dict, bool]:
                 ("moon", "Притяжение Луны"), ("sun", "Притяжение Солнца"),
             )
         }
-        st.caption("Текущий расчёт поддерживает центральную гравитацию.")
+        st.caption(
+            "Центральная гравитация учитывается всегда. Атмосфера — "
+            "статическая модель Vallado, Луна и Солнце — формулы низкой "
+            "точности. Сценарии построены без возмущений, поэтому с ними "
+            "сближение может сместиться или исчезнуть."
+        )
     return {
         "safe_distance_m": threshold, "horizon_s": horizon,
         "limits": (budget, earliest, latest), "forces": forces,

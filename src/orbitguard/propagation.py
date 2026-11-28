@@ -1,4 +1,4 @@
-"""Двухтельное движение RK45 в ECI-J2000 и единицах СИ."""
+"""Движение RK45 в ECI-J2000 и единицах СИ: центральное поле и возмущения."""
 
 import dataclasses
 import datetime
@@ -8,6 +8,15 @@ import numpy as np
 from scipy import integrate
 
 from orbitguard import constants, models
+from orbitguard.forces import drag, gravity, third_body
+
+# Возмущения ForceModel в порядке суммирования; центральное поле — всегда.
+_PERTURBATIONS = (
+    ("j2", gravity.accel_j2),
+    ("drag", drag.accel_drag),
+    ("moon", third_body.accel_moon),
+    ("sun", third_body.accel_sun),
+)
 
 
 def accel_central(
@@ -99,13 +108,13 @@ def propagate(
     numerics: models.Numerics = models.Numerics(),
     impulses: Sequence[models.Impulse] = (),
 ) -> IntegratedTrajectory:
-    """Интегрирует dr/dt=v, dv/dt=−μr/|r|³ методом RK45.
+    """Интегрирует dr/dt=v, dv/dt=a_центр+Σa_возм методом RK45.
 
     Args:
         obj: Начальное состояние в ECI, м и м/с.
         epoch: Общая timezone-aware дата UTC для t=0.
         t_span_s: Интервал (0, T), T > 0, секунды.
-        forces: Конфигурация; пока только центральное поле.
+        forces: Включённые возмущения: J2, атмосфера, Луна, Солнце.
         numerics: Допуски и максимальный шаг интегратора.
         impulses: Не более одного импульса ECI внутри [0, T].
 
@@ -113,8 +122,8 @@ def propagate(
         Траектория с общей сеткой вывода и кусочным dense output.
 
     Raises:
-        ValueError: Неверная эпоха, интервал или импульс.
-        UnsupportedForceError: Запрошена ещё не реализованная сила.
+        ValueError: Неверная эпоха, интервал, импульс или нет параметров
+            объекта для сопротивления атмосферы.
         PropagationError: Сбой интегратора или пересечение границы высоты.
     """
     if (not isinstance(epoch, datetime.datetime)
@@ -128,12 +137,11 @@ def propagate(
     models.finite(end_s, "end_s")
     if start_s != 0 or end_s <= start_s:
         raise ValueError("t_span_s must be (0, T) with T > 0")
-    enabled = [name for name in ("j2", "drag", "moon", "sun")
-               if getattr(forces, name)]
-    if enabled:
-        raise models.UnsupportedForceError(
-            f"Forces not implemented: {', '.join(enabled)}"
-        )
+    perturbations = tuple(accel for name, accel in _PERTURBATIONS
+                          if getattr(forces, name))
+    if forces.drag:
+        # Ошибка ввода видна сразу, а не на первом шаге интегратора.
+        drag.ballistic_m2pkg(obj)
     burns = tuple(impulses)
     if len(burns) > 1:
         raise ValueError("MVP supports at most one impulse")
@@ -154,9 +162,11 @@ def propagate(
         Returns:
             np.ndarray: Производная состояния (6,).
         """
-        return np.concatenate((
-            state[3:], accel_central(t_s, state[:3], state[3:], context)
-        ))
+        r_m, v_mps = state[:3], state[3:]
+        accel_mps2 = accel_central(t_s, r_m, v_mps, context)
+        for accel in perturbations:
+            accel_mps2 = accel_mps2 + accel(t_s, r_m, v_mps, context)
+        return np.concatenate((v_mps, accel_mps2))
 
     def altitude_boundary(t_s, state):
         """Событие пересечения нижней границы высоты.

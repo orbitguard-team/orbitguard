@@ -41,11 +41,14 @@ relative_velocity_mps = a.state_at(123.456)[3:] - b.state_at(123.456)[3:]
 
 ## Модель и ошибки
 
-- `dr/dt=v`, `dv/dt=−μr/|r|³`, μ и сферический радиус — constants.py.
+- `dr/dt=v`, `dv/dt=−μr/|r|³ + Σa_возм`, μ и сферический радиус — constants.py.
 - RK45 с dense output, покомпонентным atol и max_step_s из Numerics.
 - Вектор Δv добавляется к скорости; исходный SpaceObject не изменяется.
-- J2/атмосфера/Луна/Солнце пока вызывают UnsupportedForceError. Их включение
-  должно сопровождаться отдельной реализацией и тестами.
+- Возмущения включаются флагами ForceModel: J2 — `forces/gravity.py`,
+  атмосфера — `forces/drag.py` и `atmosphere.py`, Луна и Солнце —
+  `forces/third_body.py` и `ephemeris.py`. Формулы и допущения — PHYSICS.md,
+  проверки — tests/test_gravity.py, test_drag.py, test_third_body.py.
+- drag без mass_kg, area_m2 или cd у объекта — ValueError до начала расчёта.
 - Неверный интервал, эпоха или импульс — ValueError. Поддержан только [0,T], T>0.
 - Сбой интегратора и снижение к границе 100 км — PropagationError;
   незавершённая траектория не возвращается как успешная.

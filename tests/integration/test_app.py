@@ -75,7 +75,9 @@ def test_settings_clear_old_result_and_report_errors(app):
     assert "run" not in app.session_state
     assert not app.get("download_button")
     app.button[0].click().run()
-    assert "не поддерживается" in app.error[0].value
+    assert not app.error
+    assert app.session_state["run"].result.forces.j2
+    assert len(app.get("plotly_chart")) == 2
     app.checkbox(key="safe_flyby-j2").uncheck()
     app.number_input(key="safe_flyby-budget").set_value(-1)
     app.button[0].click().run()
