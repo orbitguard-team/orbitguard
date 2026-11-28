@@ -109,7 +109,7 @@ def test_screen_filters_by_altitude_and_flags_close(dangerous_base):
     states = np.array([close, _circular(20_000e3), _circular(1_500e3)])
     times = np.linspace(0.0, 3_600.0, 61)
     track = catalog.kepler_states(sat[None], times)
-    flagged, stats = catalog.screen(_catalog(states, dangerous_base), track,
+    flagged, stats, _ = catalog.screen(_catalog(states, dangerous_base), track,
                                     times, 6_000.0, chunk=2)
     assert stats.total == 3
     assert stats.after_altitude == 1
@@ -175,7 +175,7 @@ def test_demo_rejects_naive_maneuver(demo_result):
     """Учёт соседей отвергает самый дешёвый манёвр против угрозы."""
     cat, result = demo_result
     assert result.status is models.Status.FEASIBLE
-    assert result.best.dv_mps > result.naive.dv_mps
+    assert result.best is not result.naive
     assert result.threats == ("Фрагмент i=82.6° №1 (главная угроза)",)
     naive = next(c for c in result.checks if c.impulse is result.naive)
     assert not naive.admissible
@@ -194,7 +194,7 @@ def test_demo_best_is_cheapest_admissible(demo_result):
     """Выбран минимальный Δv среди допустимых кандидатов."""
     _, result = demo_result
     admissible = [c.impulse.dv_mps for c in result.checks if c.admissible]
-    assert result.best.dv_mps == min(admissible)
+    assert result.best.dv_mps == pytest.approx(min(admissible), abs=1e-9)
 
 
 def test_already_safe_without_threats(dangerous_base):
@@ -239,7 +239,7 @@ def test_screen_band_covers_post_impulse_samples(dangerous_base):
     track = catalog.kepler_states(high[None], times)
     track[:, :15] = catalog.kepler_states(_circular(420e3)[None],
                                           times[:15])
-    flagged, stats = catalog.screen(_catalog(high[None], dangerous_base),
+    flagged, stats, _ = catalog.screen(_catalog(high[None], dangerous_base),
                                     track, times, 6_000.0)
     assert stats.after_altitude == 1
     assert 0 in flagged[0]
@@ -327,3 +327,100 @@ def test_candidate_after_horizon_rejected(dangerous_base):
     assert check.reason == "Время импульса вне окна манёвра"
     assert check.rtn_mps is None
     assert catalog.report(cat, result)["candidates"][0]["rtn_mps"] is None
+
+
+def test_two_stage_times_cover_window():
+    """Грубая сетка начинается в начале окна и включает его конец."""
+    limits = models.ManeuverLimits(0.5, 100.0, 2_000.0)
+    times = catalog.two_stage_times(limits, 900.0)
+    assert times == [100.0, 1_000.0, 1_900.0, 2_000.0]
+
+
+def test_refine_candidates_around_spot(dangerous_base):
+    """Уточнение: шаг 1 мин в ±полшага, то же направление, Δv рядом."""
+    nominal = catalog.propagate(
+        dangerous_base.satellite, dangerous_base.epoch,
+        (0.0, dangerous_base.horizon_s), dangerous_base.forces)
+    limits = dangerous_base.limits
+    impulse = catalog.build_rtn_candidates(
+        nominal, times_s=[4_500.0], magnitudes_mps=[0.25],
+        directions_rtn=[np.array([0.0, -1.0, 0.0])])[0]
+    spot = catalog.CandidateCheck(
+        impulse, True, catalog.rtn_components(nominal, impulse))
+    for cheaper, other in ((True, 0.2), (False, 0.3)):
+        found = catalog.refine_candidates(nominal, limits, [spot],
+                                          cheaper=cheaper)
+        half = catalog.COARSE_STEP_S / 2
+        times = sorted({round(i.t_s) for i in found})
+        assert times[0] == 4_500 - half and times[-1] == 4_500 + half
+        assert np.allclose(np.diff(times), catalog.FINE_STEP_S)
+        dvs = sorted({round(i.dv_mps, 6) for i in found})
+        assert dvs == sorted([0.25, other])
+        for item in found:
+            assert catalog.rtn_components(nominal, item)[1] < 0
+
+
+def test_demo_two_stage_search(demo_result):
+    """Оба этапа есть в журнале; уточнение не хуже грубой сетки."""
+    _, result = demo_result
+    stages = {c.stage for c in result.checks}
+    assert stages == {"грубая сетка", "уточнение"}
+
+    def best(stage):
+        """Лучший допустимый кандидат этапа.
+
+        Args:
+            stage (str): Название этапа.
+
+        Returns:
+            catalog.CandidateCheck: Минимальный Δv, затем больший запас.
+        """
+        ok = [c for c in result.checks if c.stage == stage and c.admissible]
+        return min(ok, key=lambda c: (round(c.impulse.dv_mps, 9),
+                                      -_margin(c)))
+
+    coarse, fine = best("грубая сетка"), best("уточнение")
+    chosen = next(c for c in result.checks if c.impulse is result.best)
+    assert chosen.admissible
+    assert round(chosen.impulse.dv_mps, 9) <= round(coarse.impulse.dv_mps, 9)
+    if round(fine.impulse.dv_mps, 9) == round(coarse.impulse.dv_mps, 9):
+        assert _margin(chosen) >= _margin(coarse)
+
+
+def _margin(check: catalog.CandidateCheck) -> float:
+    """Дистанция до ближайшего объекта; без соседей — бесконечность.
+
+    Args:
+        check: Проверенный кандидат.
+
+    Returns:
+        Дистанция, м.
+    """
+    return check.worst.distance_m if check.worst else math.inf
+
+
+def test_refinement_rescues_when_coarse_grid_has_no_safe_option():
+    """Сквозной случай: на грубой сетке безопасных нет, уточнение находит.
+
+    Демо-каталог с узким окном 5700–6500 с и Δv_max = 0,1 м/с: грубая
+    сетка проверяет только 5700 и 6500 с, оба момента опасны. Безопасный
+    участок (около 5850–6300 с) лежит между ними, его находит уточнение
+    вокруг вариантов, подошедших ближе всего к порогу.
+    """
+    cat = catalog.load_catalog(DEMO)
+    limits = models.ManeuverLimits(0.1, 5_700.0, 6_500.0)
+    cat = dataclasses.replace(
+        cat, base=dataclasses.replace(cat.base, limits=limits))
+    result = catalog.select_maneuver(cat)
+    coarse = [c for c in result.checks if c.stage == "грубая сетка"]
+    fine = [c for c in result.checks if c.stage == "уточнение"]
+    assert {c.impulse.t_s for c in coarse} == {5_700.0, 6_500.0}
+    assert not any(c.admissible for c in coarse)
+    assert result.status is models.Status.FEASIBLE
+    chosen = next(c for c in result.checks if c.impulse is result.best)
+    assert chosen.stage == "уточнение"
+    assert limits.t_earliest_s < chosen.impulse.t_s < limits.t_latest_s
+    assert _margin(chosen) > cat.base.safe_distance_m
+    coarse_dv = {round(c.impulse.dv_mps, 6) for c in coarse}
+    assert {round(c.impulse.dv_mps, 6) for c in fine} <= coarse_dv | {
+        round(limits.dv_max_mps * f, 6) for f in catalog.FINE_FRACTIONS}

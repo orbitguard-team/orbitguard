@@ -31,6 +31,12 @@ INTRO = """
    которых спутник окажется ближе порога к **любому** объекту. Из
    оставшихся берём самый дешёвый по топливу (Δv).
 
+**Поиск манёвра в два этапа.** Сначала грубо перебираем всё окно
+манёвра с шагом 15 минут. Потом берём три самых удачных варианта и
+уточняем вокруг них с шагом 1 минута: пробуем чуть меньший импульс или,
+если безопасных вариантов не нашлось, чуть больший. Так находим выгодный
+момент без перебора каждой секунды.
+
 **Направление импульса:** «разгон» (+T) — толчок вперёд по ходу движения,
 орбита поднимается; «торможение» (−T) — толчок назад, орбита опускается.
 """
@@ -160,6 +166,28 @@ def _decision(result: fleet.FleetResult, threshold_m: float) -> None:
         )
 
 
+def _stages(result: fleet.FleetResult) -> None:
+    """Сводка двухэтапного поиска.
+
+    Args:
+        result: Результат select_maneuver.
+    """
+    coarse = [c for c in result.checks if c.stage == "грубая сетка"]
+    fine = [c for c in result.checks if c.stage == "уточнение"]
+    if not coarse:
+        return
+    text = (f"**Поиск в два этапа:** грубая сетка — {len(coarse)} вариантов "
+            f"(шаг {fleet.COARSE_STEP_S / SECONDS_PER_MINUTE:g} мин), "
+            f"уточнение — {len(fine)} (шаг "
+            f"{fleet.FINE_STEP_S / SECONDS_PER_MINUTE:g} мин).")
+    chosen = next((c for c in result.checks if c.impulse is result.best),
+                  None)
+    if chosen is not None:
+        text += (" Выбранный вариант найден на этапе "
+                 f"«{chosen.stage}».")
+    st.markdown(text)
+
+
 def _funnel(stats: fleet.Stats, threats: int) -> None:
     """Воронка отбора одной строкой без обрезания чисел.
 
@@ -206,6 +234,7 @@ def show_catalog() -> None:
     if result.stats is not None:
         _funnel(result.stats, len(result.threats))
     _decision(result, threshold)
+    _stages(result)
 
     if result.checks:
         st.subheader("Все проверенные манёвры")
@@ -216,7 +245,8 @@ def show_catalog() -> None:
                             key=lambda c: (c.impulse.dv_mps, c.impulse.t_s)):
             verdict, why = _verdict(check, result.best, threshold)
             rows.append({
-                "Итог": verdict, "Δv, м/с": f"{check.impulse.dv_mps:.3f}",
+                "Итог": verdict, "Этап": check.stage,
+                "Δv, м/с": f"{check.impulse.dv_mps:.3f}",
                 "Направление": _direction(check),
                 "Когда": _when(check.impulse.t_s),
                 "Ближайший объект": (
@@ -224,7 +254,8 @@ def show_catalog() -> None:
                     if check.worst_name else _distance(check.worst, radius)),
                 "Пояснение": why,
             })
-        st.dataframe(rows, hide_index=True, height=36 * (len(rows) + 1) + 3)
+        st.dataframe(rows, hide_index=True,
+                     height=min(36 * (len(rows) + 1) + 3, 600))
 
     st.subheader("Объекты рядом со спутником")
     st.caption(f"Точное минимальное расстояние за {base.horizon_s / 3600:g} ч"

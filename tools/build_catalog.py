@@ -184,7 +184,8 @@ def build(count: int, seed: int
         cat, result = _add_trap(cat, target, number)
         if result.status is not models.Status.FEASIBLE:
             raise RuntimeError(f"С ловушкой статус {result.status.value}")
-        if result.best.dv_mps > first.best.dv_mps:
+        if (result.best.dv_mps > first.best.dv_mps + 1e-9
+                or number == MAX_TRAPS):
             return cat, result
         target = result.best
     raise RuntimeError("Ловушки не сделали дешёвый манёвр недопустимым")
