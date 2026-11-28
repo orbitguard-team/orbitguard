@@ -46,15 +46,6 @@ def test_calculated_scenarios(app, name, status, has_maneuver):
     assert (run.result.best is not None) is has_maneuver
     assert bool(app.success) is (status != "no_feasible_candidate")
     assert bool(app.warning) is (status == "no_feasible_candidate")
-    if status == "no_feasible_candidate":
-        best = max(
-            item.after.closest.distance_m for item in run.result.candidates
-            if item.after is not None
-        )
-        assert any(
-            f"{best:.2f} м" in message.value for message in app.info
-        )
-        assert run.result.after is None
     distances, close_view, positions = [
         json.loads(chart.proto.spec) for chart in app.get("plotly_chart")
     ]
@@ -65,6 +56,26 @@ def test_calculated_scenarios(app, name, status, has_maneuver):
         has_maneuver
     )
     threshold = run.scenario.safe_distance_m
+    if status == "no_feasible_candidate":
+        threshold += run.scenario.numerics.distance_margin_m
+        candidate = max(
+            (item for item in run.result.candidates if item.after is not None),
+            key=lambda item: (item.after.closest.distance_m,
+                              -item.impulse.dv_mps),
+        )
+        best_distance = candidate.after.closest.distance_m
+        metrics = {item.label: item.value for item in app.metric}
+        assert metrics["Минимальная дистанция"] == f"{best_distance:.2f} м"
+        assert metrics["Δv"] == f"{candidate.impulse.dv_mps:.4f} м/с"
+        assert metrics["Момент импульса"] == f"{candidate.impulse.t_s:.2f} с"
+        assert any(
+            trace["name"] == "Лучший проверенный" for trace in distances["data"]
+        )
+        assert any(
+            f"Требуется {threshold:g} м" in caption.value
+            for caption in app.caption
+        )
+        assert run.result.after is None
     assert any(
         shape["y0"] == shape["y1"] == threshold
         for shape in distances["layout"]["shapes"]
@@ -76,6 +87,8 @@ def test_calculated_scenarios(app, name, status, has_maneuver):
         if trace["mode"] == "markers+text"
     ]
     assert minima[0] == pytest.approx(run.result.before.closest.distance_m)
+    if status == "no_feasible_candidate":
+        assert minima[1] == pytest.approx(best_distance)
     assert len(app.get("table")) == 1
     if has_maneuver:
         assert distances["layout"]["yaxis"]["range"][1] < 10_000
