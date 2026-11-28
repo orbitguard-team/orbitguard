@@ -3,6 +3,8 @@
 import dataclasses
 import json
 import math
+import os
+import sqlite3
 import pathlib
 import sys
 
@@ -144,6 +146,43 @@ def test_save_load_roundtrip(tmp_path, dangerous_base):
     assert loaded.kind(1) == "rocket_body"
     assert loaded.body(1).mass_kg == 2.0
     assert loaded.base.name == dangerous_base.name
+
+
+def test_sqlite_catalog_roundtrip(tmp_path, dangerous_base):
+    """SQLite сохраняет единицы, имена, типы, параметры и сценарий."""
+    states = np.array([_circular(420e3), _circular(800e3, phase_rad=1.0)])
+    original = catalog.Catalog(
+        "sqlite-rt", dangerous_base, np.array([7, 8]),
+        np.array([0, 2]), states,
+        np.array([[1.0, 0.1, 2.2], [2.0, 0.2, 2.2]]), {7: "семь"},
+        "синтетические тестовые данные")
+    path = tmp_path / "catalog.sqlite3"
+    scenario = ROOT / "scenarios" / "dangerous_feasible.json"
+    catalog.save_catalog_sqlite(
+        path, original, base_scenario=os.path.relpath(scenario, tmp_path))
+    loaded = catalog.load_catalog_sqlite(path)
+    np.testing.assert_array_equal(loaded.ids, original.ids)
+    np.testing.assert_array_equal(loaded.kinds, original.kinds)
+    np.testing.assert_array_equal(loaded.states, original.states)
+    np.testing.assert_array_equal(loaded.params, original.params)
+    assert loaded.label(0) == "семь"
+    assert loaded.kind(1) == "rocket_body"
+    assert loaded.source == original.source
+    assert loaded.base.name == dangerous_base.name
+
+
+def test_sqlite_catalog_rejects_empty_and_unknown_version(tmp_path):
+    """Пустая база и неизвестная версия схемы дают понятную ошибку."""
+    empty = tmp_path / "empty.sqlite3"
+    sqlite3.connect(empty).close()
+    with pytest.raises(ValueError, match="Версия SQLite-каталога"):
+        catalog.load_catalog_sqlite(empty)
+
+    wrong_version = tmp_path / "wrong-version.sqlite3"
+    with sqlite3.connect(wrong_version) as connection:
+        connection.execute("PRAGMA user_version = 2")
+    with pytest.raises(ValueError, match="Версия SQLite-каталога 2"):
+        catalog.load_catalog_sqlite(wrong_version)
 
 
 def test_rtn_components_of_grid(dangerous_base):
