@@ -21,4 +21,5 @@ def test_extra_page_selects_maneuver_with_neighbors():
     assert any("Отбор объектов" in m.value for m in page.markdown)
     assert len(page.dataframe) == 2
     choices = page.dataframe[0].value
-    assert (choices["Итог"] == "⭐ выбран").sum() == 1\n    assert "Запас к порогу" in choices.columns\n    assert "Когда" in choices.columns
+    assert (choices["Итог"] == "⭐ выбран").sum() == 1
+    assert "Запас к порогу" in choices.columns\n    assert "Когда" in choices.columns
