@@ -61,6 +61,25 @@ class Run:
     debris: models.Trajectory | None
     before: models.Trajectory | None
     after: models.Trajectory | None
+    attempt_track: models.Trajectory | None = None
+
+
+def _best_attempt(
+    result: models.ManeuverResult,
+) -> models.CandidateResult | None:
+    """Выбирает наибольшую минимальную дистанцию из журнала.
+
+    Args:
+        result: Результат перебора импульсов.
+
+    Returns:
+        Кандидат с рассчитанной траекторией, если он есть.
+    """
+    return max(
+        (item for item in result.candidates if item.after is not None),
+        key=lambda item: (item.after.closest.distance_m, -item.impulse.dv_mps),
+        default=None,
+    )
 
 
 def calculate(scenario: models.Scenario) -> Run:
@@ -125,9 +144,14 @@ def calculate(scenario: models.Scenario) -> Run:
 
     debris = track(scenario.debris)
     after = track(scenario.satellite, (result.best,)) if result.best else None
+    attempt_track = None
+    if result.status is models.Status.NO_FEASIBLE_CANDIDATE:
+        attempt = _best_attempt(result)
+        if attempt is not None:
+            attempt_track = track(scenario.satellite, (attempt.impulse,))
     return Run(
         scenario, result, candidates, perf_counter() - start,
-        debris, before, after,
+        debris, before, after, attempt_track,
     )
 
 
@@ -172,13 +196,15 @@ def _add_marker(
 def _distance_figure(
     run: Run, before: models.ConjunctionResult,
     after: models.ConjunctionResult | None,
+    *, show_attempt: bool = False,
 ) -> go.Figure:
     """Рисует крупный план минимумов и порога в метрах.
 
     Args:
         run: Траектории и настройки одного запуска.
         before: Результат сближения без манёвра.
-        after: Результат после манёвра, если он найден.
+        after: Результат показанного импульса, если он рассчитан.
+        show_attempt: Показать попытку, не достигшую нужной дистанции.
 
     Returns:
         График расстояния с подписанными минимумами.
@@ -186,6 +212,10 @@ def _distance_figure(
     closest = before.closest
     other = after.closest if after is not None else closest
     threshold = run.scenario.safe_distance_m
+    limit_label = "Порог"
+    if show_attempt:
+        threshold += run.scenario.numerics.distance_margin_m
+        limit_label = "Порог с запасом"
     scale = max(threshold, closest.distance_m, other.distance_m)
     speed = max(closest.rel_speed_mps, other.rel_speed_mps, 1.0)
     horizon = run.scenario.horizon_s
@@ -198,7 +228,12 @@ def _distance_figure(
     figure = go.Figure()
     series = [(run.before, closest, "Без манёвра", "#1565c0")]
     if after is not None:
-        series.append((run.after, other, "С манёвром", "#00835d"))
+        if show_attempt:
+            series.append(
+                (run.attempt_track, other, "Лучший проверенный", "#aa5600")
+            )
+        else:
+            series.append((run.after, other, "С манёвром", "#00835d"))
     for track, minimum, label, color in series:
         samples = np.union1d(times, [minimum.t_s])
         distances = [
@@ -219,7 +254,7 @@ def _distance_figure(
         )
     figure.add_hline(
         y=threshold, line_dash="dash", line_color="#45556c",
-        annotation_text=f"Порог {threshold:g} м",
+        annotation_text=f"{limit_label} {threshold:g} м",
     )
     figure.update_layout(
         xaxis_title=(
@@ -625,12 +660,13 @@ def show_charts(run: Run) -> None:
     if run.before is None or run.debris is None or before is None:
         return
     after = run.result.after if run.after is not None else None
-    st.subheader("Расстояние в момент сближения")
-    st.caption(
-        "Точки показывают минимумы за весь расчёт. "
-        "Горизонтальная линия — заданный порог."
-    )
-    st.plotly_chart(_distance_figure(run, before, after))
+    if run.attempt_track is None:
+        st.subheader("Расстояние в момент сближения")
+        st.caption(
+            "Точки показывают минимумы за весь расчёт. "
+            "Горизонтальная линия — заданный порог."
+        )
+        st.plotly_chart(_distance_figure(run, before, after))
     with st.expander("Сближения за весь расчёт", expanded=True):
         _show_minima(before, after, run.scenario.horizon_s)
     with st.expander("3D крупным планом"):
@@ -660,11 +696,7 @@ def _show_best_attempt(
     """
     if result.before is None:
         return
-    best = max(
-        (item for item in result.candidates if item.after is not None),
-        key=lambda item: (item.after.closest.distance_m, -item.impulse.dv_mps),
-        default=None,
-    )
+    best = _best_attempt(result)
     if best is None:
         st.caption("В текущих ограничениях нет рассчитанного импульса.")
     elif best.after.closest.distance_m <= result.before.closest.distance_m:
@@ -689,7 +721,25 @@ def _show_alternatives(run: Run) -> None:
     limits = run.scenario.limits
     threshold = run.scenario.safe_distance_m
     required = threshold + run.scenario.numerics.distance_margin_m
-    _show_best_attempt(run.result, required)
+    attempt = _best_attempt(run.result)
+    if attempt is None:
+        st.caption("В текущих ограничениях нет рассчитанного импульса.")
+    else:
+        distance = attempt.after.closest.distance_m
+        with st.container(border=True):
+            st.subheader("Лучший проверенный вариант")
+            minimum, impulse, timing = st.columns(3)
+            minimum.metric("Минимальная дистанция", f"{distance:.2f} м")
+            impulse.metric("Δv", f"{attempt.impulse.dv_mps:.4f} м/с")
+            timing.metric("Момент импульса", f"{attempt.impulse.t_s:.2f} с")
+            st.caption(
+                f"Требуется {required:g} м "
+                f"(порог {threshold:g} м + запас {required - threshold:g} м). "
+                f"Не хватает {required - distance:.2f} м."
+            )
+            st.plotly_chart(_distance_figure(
+                run, run.result.before, attempt.after, show_attempt=True,
+            ))
 
     with st.expander("Проверить больший лимит Δv"):
         st.caption(
@@ -705,7 +755,7 @@ def _show_alternatives(run: Run) -> None:
         if submitted:
             st.session_state.pop("budget_trial", None)
             if budget <= limits.dv_max_mps:
-                st.error("Укажите пробный лимит выше исходного.")
+                st.error("Укажи пробный лимит выше исходного.")
             else:
                 try:
                     trial_scenario = replace(
@@ -757,6 +807,7 @@ def show_result(run: Run) -> None:
         st.success("Найден допустимый импульс среди проверенных кандидатов.")
     elif result.status is status.NO_FEASIBLE_CANDIDATE:
         st.warning("Среди проверенных кандидатов допустимый манёвр не найден.")
+        _show_alternatives(run)
     else:
         st.error(result.message or "Не удалось рассчитать траектории.")
 
@@ -784,8 +835,6 @@ def show_result(run: Run) -> None:
                 f"Время импульса: {metrics['impulse_t_s']:.3f} с",
             )
 
-    if result.status is status.NO_FEASIBLE_CANDIDATE:
-        _show_alternatives(run)
     show_charts(run)
     st.download_button(
         "Скачать JSON-отчёт",
