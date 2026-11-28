@@ -4,7 +4,6 @@
 """
 
 import json
-import math
 from pathlib import Path
 
 import streamlit as st
@@ -145,7 +144,13 @@ def _candidate_summary(check: fleet.CandidateCheck, radius_m: float,
 
 def _decision(result: fleet.FleetResult, threshold_m: float,
               radius_m: float) -> None:
-    """Показывает итог и несколько показательных вариантов."""
+    """Показывает итог и несколько показательных вариантов.
+
+    Args:
+        result: Результат поиска манёвра для каталога.
+        threshold_m: Минимальная безопасная дистанция в метрах.
+        radius_m: Радиус точной проверки объектов в метрах.
+    """
     status = models.Status
     by_impulse = {id(check.impulse): check for check in result.checks}
     if result.status is status.ALREADY_SAFE:
@@ -385,9 +390,10 @@ def show_catalog() -> None:
             "Объект": row.name,
             "До манёвра": _distance(row.before, radius),
             "После манёвра": _distance(row.after, radius),
-            "Порог выдержан": (
-                "да" if row.after is None
-                or row.after.distance_m >= threshold else "нет"),
+            "Порог после манёвра": (
+                "не оценено: манёвр не найден" if result.best is None
+                else "вне точной проверки" if row.after is None
+                else "да" if row.after.distance_m >= threshold else "нет"),
         } for row in result.rows], hide_index=True)
 
     st.download_button(
