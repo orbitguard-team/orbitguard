@@ -46,7 +46,7 @@ def test_calculated_scenarios(app, name, status, has_maneuver):
     assert (run.result.best is not None) is has_maneuver
     assert bool(app.success) is (status != "no_feasible_candidate")
     assert bool(app.warning) is (status == "no_feasible_candidate")
-    positions, distances = [
+    distances, close_view, positions = [
         json.loads(chart.proto.spec) for chart in app.get("plotly_chart")
     ]
     assert positions["layout"]["scene"]["aspectmode"] == "data"
@@ -55,11 +55,22 @@ def test_calculated_scenarios(app, name, status, has_maneuver):
     assert any(trace["name"] == "Импульс" for trace in positions["data"]) is (
         has_maneuver
     )
-    threshold = run.scenario.safe_distance_m / 1000
+    threshold = run.scenario.safe_distance_m
     assert any(
         shape["y0"] == shape["y1"] == threshold
         for shape in distances["layout"]["shapes"]
     )
+    assert close_view["layout"]["scene"]["aspectmode"] == "data"
+    assert distances["layout"]["yaxis"]["title"]["text"].endswith(", м")
+    minima = [
+        trace["y"][0] for trace in distances["data"]
+        if trace["mode"] == "markers+text"
+    ]
+    assert minima[0] == pytest.approx(run.result.before.closest.distance_m)
+    assert len(app.get("table")) == 1
+    if has_maneuver:
+        assert distances["layout"]["yaxis"]["range"][1] < 10_000
+        assert minima[1] == pytest.approx(run.result.after.closest.distance_m)
     assert len(app.get("download_button")) == 1
     report = json.loads(export_result_json(
         run.scenario, run.result, candidates=run.candidates,
@@ -74,7 +85,7 @@ def test_settings_clear_old_result_and_report_errors(app):
     """Изменение силы и ошибочного ввода убирает результат."""
     app.selectbox[0].select("Безопасный пролёт")
     app.button[0].click().run()
-    assert len(app.get("plotly_chart")) == 2
+    assert len(app.get("plotly_chart")) == 3
     j2 = app.checkbox(key="safe_flyby-j2")
     assert j2.value is False
     j2.check().run()
@@ -83,7 +94,7 @@ def test_settings_clear_old_result_and_report_errors(app):
     app.button[0].click().run()
     assert not app.error
     assert app.session_state["run"].result.forces.j2
-    assert len(app.get("plotly_chart")) == 2
+    assert len(app.get("plotly_chart")) == 3
     app.checkbox(key="safe_flyby-j2").uncheck()
     app.number_input(key="safe_flyby-budget").set_value(-1)
     app.button[0].click().run()
