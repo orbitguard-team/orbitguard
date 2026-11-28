@@ -5,6 +5,7 @@
 
 import json
 import math
+import sqlite3
 from pathlib import Path
 
 import streamlit as st
@@ -12,7 +13,8 @@ import streamlit as st
 from orbitguard import catalog as fleet
 from orbitguard import models
 
-CATALOG_PATH = Path(__file__).resolve().parents[1] / "catalogs" / "demo"
+CATALOG_PATH = (Path(__file__).resolve().parents[1] / "catalogs" / "demo"
+                / "catalog.sqlite3")
 KIND_LABELS = {
     "debris": "обломок", "satellite": "спутник", "rocket_body": "ступень",
 }
@@ -211,8 +213,8 @@ def show_catalog() -> None:
     with st.expander("Как это работает", expanded=True):
         st.markdown(INTRO)
     try:
-        cat = fleet.load_catalog(CATALOG_PATH)
-    except (ValueError, OSError, KeyError) as exc:
+        cat = fleet.load_catalog_sqlite(CATALOG_PATH)
+    except (ValueError, OSError, KeyError, sqlite3.Error) as exc:
         st.error(f"Не удалось загрузить каталог: {exc}")
         return
     base = cat.base
