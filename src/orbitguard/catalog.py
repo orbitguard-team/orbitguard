@@ -91,16 +91,37 @@ class Catalog:  # pylint: disable=too-many-instance-attributes
             raise ValueError("params должен иметь форму (N, 3)")
 
     def label(self, index: int) -> str:
-        """Имя объекта по индексу."""
+        """Имя объекта по индексу.
+
+        Args:
+            index: Индекс в каталоге.
+
+        Returns:
+            Имя из names или «Объект id».
+        """
         ident = int(self.ids[index])
         return self.names.get(ident, f"Объект {ident}")
 
     def kind(self, index: int) -> str:
-        """Тип объекта по индексу."""
+        """Тип объекта по индексу.
+
+        Args:
+            index: Индекс в каталоге.
+
+        Returns:
+            Строка из KINDS.
+        """
         return KINDS[int(self.kinds[index])]
 
     def body(self, index: int) -> models.SpaceObject:
-        """Объект для точного RK45."""
+        """Объект для точного RK45.
+
+        Args:
+            index: Индекс в каталоге.
+
+        Returns:
+            SpaceObject с параметрами тела, если они заданы.
+        """
         physics = {}
         if self.params is not None:
             mass, area, drag = (float(x) for x in self.params[index])
@@ -257,8 +278,9 @@ def rtn_components(trajectory: models.Trajectory,
     return tuple(float(axis @ impulse.dv_eci_mps) for axis in basis)
 
 
-def grid_candidates(trajectory: models.Trajectory,
-                    limits: models.ManeuverLimits) -> tuple[models.Impulse, ...]:
+def grid_candidates(
+    trajectory: models.Trajectory, limits: models.ManeuverLimits,
+) -> tuple[models.Impulse, ...]:
     """Сетка RTN-импульсов прототипа в окне манёвра.
 
     Args:
@@ -350,7 +372,15 @@ def select_maneuver(  # pylint: disable=too-many-locals,too-many-branches
 
     def track(obj: models.SpaceObject,
               impulses: tuple[models.Impulse, ...] = ()) -> models.Trajectory:
-        """RK45 на горизонте базового сценария."""
+        """RK45 на горизонте базового сценария.
+
+        Args:
+            obj: Объект с начальным состоянием.
+            impulses: Импульсы спутника, не более одного.
+
+        Returns:
+            Траектория в ECI-J2000.
+        """
         return propagate(obj, base.epoch, span, forces,
                          numerics=numerics, impulses=impulses)
 
@@ -405,7 +435,14 @@ def select_maneuver(  # pylint: disable=too-many-locals,too-many-branches
 
     def rows(after: dict[int, models.ConjunctionResult] | None
              ) -> tuple[NeighborRow, ...]:
-        """Таблица по объектам, найденным скринингом."""
+        """Таблица по объектам, найденным скринингом.
+
+        Args:
+            after: Точные результаты для выбранного манёвра или None.
+
+        Returns:
+            Строки, отсортированные по наименьшей дистанции.
+        """
         shown = sorted(set(before) | set(after or {}), key=lambda i: min(
             res[i].closest.distance_m for res in (before, after or {})
             if i in res))
@@ -434,7 +471,7 @@ def select_maneuver(  # pylint: disable=too-many-locals,too-many-branches
         after = next(tracked)
         bad = [i for i, res in after.items() if not res.accepted]
         worst = min(after, default=None,
-                    key=lambda i: after[i].closest.distance_m)
+                    key=lambda i, res=after: res[i].closest.distance_m)
         if not bad:
             reason = ""
         elif any(i in threats for i in bad):
@@ -449,7 +486,14 @@ def select_maneuver(  # pylint: disable=too-many-locals,too-many-branches
         results_by_check[position] = after
 
     def cheapest(indices: Sequence[int]) -> int | None:
-        """Индекс кандидата с минимальным Δv, затем ранним временем."""
+        """Индекс кандидата с минимальным Δv, затем ранним временем.
+
+        Args:
+            indices: Индексы кандидатов.
+
+        Returns:
+            Индекс или None для пустого списка.
+        """
         return min(indices, default=None, key=lambda i: (
             candidates[i].dv_mps, candidates[i].t_s))
 
@@ -529,12 +573,26 @@ def load_catalog(directory: str | pathlib.Path) -> Catalog:
 
 
 def _approach(item: models.Approach | None) -> dict[str, float] | None:
-    """Сближение для JSON."""
+    """Сближение для JSON.
+
+    Args:
+        item: Сближение или None.
+
+    Returns:
+        Словарь полей или None.
+    """
     return dataclasses.asdict(item) if item else None
 
 
 def _impulse(item: models.Impulse | None) -> dict[str, Any] | None:
-    """Импульс для JSON."""
+    """Импульс для JSON.
+
+    Args:
+        item: Импульс или None.
+
+    Returns:
+        Словарь с t_s, dv_eci_mps, dv_mps или None.
+    """
     if item is None:
         return None
     return {"t_s": item.t_s, "dv_eci_mps": item.dv_eci_mps.tolist(),

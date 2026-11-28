@@ -43,7 +43,17 @@ INCLINATIONS_DEG = (51.6, 53.0, 65.0, 82.6, 86.4, 97.5, 98.6)
 def _states(perigee_m: np.ndarray, apogee_m: np.ndarray,
             inclination_rad: np.ndarray, rng: np.random.Generator
             ) -> np.ndarray:
-    """Векторно: элементы со случайными углами → состояния ECI (N, 6)."""
+    """Векторно: элементы со случайными углами → состояния ECI.
+
+    Args:
+        perigee_m: (N,) высоты перигея, м.
+        apogee_m: (N,) высоты апогея, м.
+        inclination_rad: (N,) наклонения, рад.
+        rng: Генератор случайных чисел.
+
+    Returns:
+        (N, 6) состояния, м и м/с.
+    """
     count = perigee_m.size
     rp, ra = perigee_m + EARTH_RADIUS_M, apogee_m + EARTH_RADIUS_M
     sma, ecc = (rp + ra) / 2, (ra - rp) / (ra + rp)
@@ -70,7 +80,15 @@ def _states(perigee_m: np.ndarray, apogee_m: np.ndarray,
 
 def population(count: int, rng: np.random.Generator
                ) -> tuple[np.ndarray, np.ndarray]:
-    """Случайные объекты: коды типов (N,) и состояния (N, 6)."""
+    """Случайная популяция объектов.
+
+    Args:
+        count: Число объектов.
+        rng: Генератор случайных чисел.
+
+    Returns:
+        Коды типов (N,) и состояния (N, 6).
+    """
     group = rng.choice(len(MIX), size=count, p=MIX)
     perigee = np.empty(count)
     apogee = np.empty(count)
@@ -92,7 +110,18 @@ def population(count: int, rng: np.random.Generator
 
 def _with(cat: catalog.Catalog, kind: int, state: np.ndarray,
           ident: int, name: str) -> catalog.Catalog:
-    """Каталог с добавленным объектом в начале."""
+    """Каталог с добавленным объектом в начале.
+
+    Args:
+        cat: Исходный каталог.
+        kind: Код типа.
+        state: Состояние (6,).
+        ident: Идентификатор.
+        name: Имя объекта.
+
+    Returns:
+        Новый каталог.
+    """
     return dataclasses.replace(
         cat, ids=np.concatenate(([ident], cat.ids)),
         kinds=np.concatenate(([kind], cat.kinds)).astype(np.int8),
@@ -103,7 +132,16 @@ def _with(cat: catalog.Catalog, kind: int, state: np.ndarray,
 
 def _trap_state(base: models.Scenario, impulse: models.Impulse,
                 t_s: float) -> np.ndarray:
-    """Состояние на эпохе объекта в 300 м от спутника после impulse в t_s."""
+    """Состояние на эпохе объекта в 300 м от спутника после impulse в t_s.
+
+    Args:
+        base: Базовый сценарий.
+        impulse: Манёвр, против которого строится ловушка.
+        t_s: Момент сближения, с.
+
+    Returns:
+        Состояние (6,) на эпохе.
+    """
     after = propagation.propagate(
         base.satellite, base.epoch, (0.0, base.horizon_s), base.forces,
         numerics=base.numerics, impulses=(impulse,))
@@ -117,6 +155,13 @@ def _trap_state(base: models.Scenario, impulse: models.Impulse,
 def build(count: int, seed: int
           ) -> tuple[catalog.Catalog, catalog.FleetResult]:
     """Каталог с ловушкой и результат выбора манёвра.
+
+    Args:
+        count: Число случайных объектов.
+        seed: Seed генератора.
+
+    Returns:
+        Каталог и результат select_maneuver.
 
     Raises:
         RuntimeError: Ни один момент ловушки не дал нужного эффекта.
@@ -149,6 +194,14 @@ def _add_trap(cat: catalog.Catalog, target: models.Impulse, number: int
               ) -> tuple[catalog.Catalog, catalog.FleetResult]:
     """Добавляет ловушку против target; она не опасна без манёвра.
 
+    Args:
+        cat: Каталог.
+        target: Манёвр, который ловушка делает недопустимым.
+        number: Номер ловушки.
+
+    Returns:
+        Каталог с ловушкой и новый результат.
+
     Raises:
         RuntimeError: Ни один момент ловушки не подошёл.
     """
@@ -168,7 +221,15 @@ def _add_trap(cat: catalog.Catalog, target: models.Impulse, number: int
 
 
 def _same(first: models.Impulse | None, second: models.Impulse | None) -> bool:
-    """Совпадают ли импульсы."""
+    """Совпадают ли импульсы.
+
+    Args:
+        first: Первый импульс.
+        second: Второй импульс.
+
+    Returns:
+        True при равных времени и векторе.
+    """
     if first is None or second is None:
         return first is second
     return (first.t_s == second.t_s
@@ -198,9 +259,10 @@ def main(argv: list[str] | None = None) -> int:
     for check in result.checks:
         print(f"  кандидат t={check.impulse.t_s:6g} T={check.rtn_mps[1]:+.3f}"
               f" ok={check.admissible} {check.worst_name} {check.reason}")
+    far = "    далеко"
     for row in result.rows:
-        before = f"{row.before.distance_m:10.0f}" if row.before else "    далеко"
-        after = f"{row.after.distance_m:10.0f}" if row.after else "    далеко"
+        before = f"{row.before.distance_m:10.0f}" if row.before else far
+        after = f"{row.after.distance_m:10.0f}" if row.after else far
         print(f"  {row.name:40s} {before} {after}")
     return 0
 

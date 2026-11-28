@@ -1,5 +1,6 @@
 """Интерфейс расчёта сближений и импульсных манёвров OrbitGuard."""
 
+import json
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
@@ -8,8 +9,6 @@ from time import perf_counter
 import numpy as np
 import plotly.graph_objects as go
 import streamlit as st
-
-import json
 
 from orbitguard import catalog as fleet
 from orbitguard import models
@@ -773,7 +772,15 @@ def settings(scenario: models.Scenario) -> tuple[dict, bool]:
 
 
 def _fmt_m(approach: models.Approach | None, radius_m: float) -> str:
-    """Точная дистанция в метрах или граница скрининга."""
+    """Точная дистанция в метрах или граница скрининга.
+
+    Args:
+        approach: Сближение или None, если объект дальше радиуса.
+        radius_m: Радиус скрининга, м.
+
+    Returns:
+        Текст для таблицы.
+    """
     if approach is None:
         return f"> {radius_m / METERS_PER_KM:g} км"
     return f"{approach.distance_m:,.0f}"
@@ -781,7 +788,15 @@ def _fmt_m(approach: models.Approach | None, radius_m: float) -> str:
 
 def _fmt_impulse(impulse: models.Impulse | None,
                  checks: tuple[fleet.CandidateCheck, ...] = ()) -> str:
-    """Короткое описание импульса с направлением вдоль орбиты."""
+    """Короткое описание импульса с направлением вдоль орбиты.
+
+    Args:
+        impulse: Импульс или None.
+        checks: Журнал кандидатов с компонентами RTN.
+
+    Returns:
+        Текст «Δv ±T при t».
+    """
     if impulse is None:
         return "—"
     along = next((c.rtn_mps[1] for c in checks if c.impulse is impulse), None)
