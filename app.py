@@ -705,7 +705,7 @@ def _show_alternatives(run: Run) -> None:
         if submitted:
             st.session_state.pop("budget_trial", None)
             if budget <= limits.dv_max_mps:
-                st.error("Укажи пробный лимит выше исходного.")
+                st.error("Укажите пробный лимит выше исходного.")
             else:
                 try:
                     trial_scenario = replace(
