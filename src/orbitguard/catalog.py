@@ -28,6 +28,7 @@
 """
 
 import dataclasses
+from contextlib import closing
 import json
 import math
 import pathlib
@@ -810,7 +811,7 @@ def save_catalog_sqlite(path: str | pathlib.Path, catalog: Catalog, *,
             catalog.label(index), *map(float, states[index]), *physics,
         ))
 
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection:
         connection.execute("PRAGMA user_version = 1")
         connection.executescript("""
             DROP TABLE IF EXISTS catalog_objects;
@@ -826,7 +827,8 @@ def save_catalog_sqlite(path: str | pathlib.Path, catalog: Catalog, *,
                     ('debris', 'satellite', 'rocket_body')),
                 name TEXT NOT NULL,
                 rx_m REAL NOT NULL, ry_m REAL NOT NULL, rz_m REAL NOT NULL,
-                vx_mps REAL NOT NULL, vy_mps REAL NOT NULL, vz_mps REAL NOT NULL,
+                vx_mps REAL NOT NULL, vy_mps REAL NOT NULL,
+                vz_mps REAL NOT NULL,
                 mass_kg REAL, area_m2 REAL, cd REAL,
                 CHECK ((mass_kg IS NULL AND area_m2 IS NULL AND cd IS NULL)
                     OR (mass_kg IS NOT NULL AND area_m2 IS NOT NULL
@@ -845,6 +847,7 @@ def save_catalog_sqlite(path: str | pathlib.Path, catalog: Catalog, *,
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             rows,
         )
+        connection.commit()
 
 
 def load_catalog_sqlite(path: str | pathlib.Path) -> Catalog:
@@ -866,7 +869,8 @@ def load_catalog_sqlite(path: str | pathlib.Path) -> Catalog:
         sqlite3.Error: База повреждена или имеет неверную структуру.
     """
     path = pathlib.Path(path)
-    with sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True) as connection:
+    database_uri = f"{path.resolve().as_uri()}?mode=ro"
+    with closing(sqlite3.connect(database_uri, uri=True)) as connection:
         version = connection.execute("PRAGMA user_version").fetchone()[0]
         if version != SQLITE_SCHEMA_VERSION:
             raise ValueError(
@@ -888,7 +892,9 @@ def load_catalog_sqlite(path: str | pathlib.Path) -> Catalog:
                 or metadata["position_unit"] != "m"
                 or metadata["velocity_unit"] != "m/s"
                 or metadata["time_unit"] != "s"):
-            raise ValueError("Каталог должен хранить ECI-J2000, м, м/с и секунды")
+            raise ValueError(
+                "Каталог должен хранить ECI-J2000, м, м/с и секунды"
+            )
         rows = connection.execute(
             """SELECT object_id, kind, name, rx_m, ry_m, rz_m,
                       vx_mps, vy_mps, vz_mps, mass_kg, area_m2, cd
