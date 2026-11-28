@@ -650,8 +650,100 @@ def show_charts(run: Run) -> None:
 
 
 def clear_run() -> None:
-    """Сбрасывает результат, когда пользователь редактирует вход."""
+    """Сбрасывает результаты при редактировании исходных настроек."""
     st.session_state.pop("run", None)
+    st.session_state.pop("budget_trial", None)
+
+
+def _show_best_attempt(
+    result: models.ManeuverResult, threshold_m: float,
+) -> None:
+    """Показывает лучший проверенный вариант, если он улучшает прогноз.
+
+    Args:
+        result: Результат расчёта в исходных ограничениях.
+        threshold_m: Требуемая минимальная дистанция в метрах с запасом.
+    """
+    if result.before is None:
+        return
+    best = max(
+        (item for item in result.candidates if item.after is not None),
+        key=lambda item: (item.after.closest.distance_m, -item.impulse.dv_mps),
+        default=None,
+    )
+    if best is None:
+        st.caption("В текущих ограничениях нет рассчитанного импульса.")
+    elif best.after.closest.distance_m <= result.before.closest.distance_m:
+        st.caption("Ни один проверенный импульс не улучшил исходную дистанцию.")
+    else:
+        distance = best.after.closest.distance_m
+        st.info(
+            f"Лучший проверенный вариант в текущих ограничениях: "
+            f"{distance:.2f} м. До цели с запасом не хватает "
+            f"{threshold_m - distance:.2f} м. "
+            f"Δv = {best.impulse.dv_mps:.4f} м/с, "
+            f"момент импульса {best.impulse.t_s:.2f} с от начала."
+        )
+
+
+def _show_alternatives(run: Run) -> None:
+    """Показывает варианты при недостаточной дистанции.
+
+    Args:
+        run: Исходный расчёт с результатом без допустимого манёвра.
+    """
+    limits = run.scenario.limits
+    threshold = run.scenario.safe_distance_m
+    required = threshold + run.scenario.numerics.distance_margin_m
+    _show_best_attempt(run.result, required)
+
+    with st.expander("Проверить больший лимит Δv"):
+        st.caption(
+            "Пробный расчёт с другим бюджетом. Исходные ограничения "
+            "и результат сохраняются."
+        )
+        with st.form("budget_trial_form"):
+            budget = st.number_input(
+                "Пробный лимит Δv, м/с", min_value=float(limits.dv_max_mps),
+                value=float(limits.dv_max_mps), step=0.05, format="%.3f",
+            )
+            submitted = st.form_submit_button("Проверить лимит")
+        if submitted:
+            st.session_state.pop("budget_trial", None)
+            if budget <= limits.dv_max_mps:
+                st.error("Укажите пробный лимит выше исходного.")
+            else:
+                try:
+                    trial_scenario = replace(
+                        run.scenario, limits=replace(limits, dv_max_mps=budget),
+                    )
+                    with st.spinner("Проверяем пробный лимит Δv…"):
+                        trial = calculate(trial_scenario)
+                    st.session_state["budget_trial"] = (
+                        budget, trial.result,
+                    )
+                except (ValueError, models.PropagationError) as exc:
+                    st.error(f"Пробный расчёт не выполнен: {exc}")
+
+        saved = st.session_state.get("budget_trial")
+        if saved is None:
+            return
+        trial_budget, result = saved
+        st.caption(f"Проверенный пробный лимит: {trial_budget:g} м/с.")
+        if result.best is not None and result.after is not None:
+            impulse = result.best
+            st.info(
+                f"При пробном лимите найден вариант: Δv "
+                f"{impulse.dv_mps:.4f} м/с в момент {impulse.t_s:.2f} с. "
+                f"Минимум {result.after.closest.distance_m:.2f} м."
+            )
+        elif result.status is models.Status.NO_FEASIBLE_CANDIDATE:
+            st.warning(
+                "При пробном лимите подходящий манёвр тоже не найден."
+            )
+            _show_best_attempt(result, required)
+        elif result.status is models.Status.PROPAGATION_FAILED:
+            st.error(result.message or "Не удалось рассчитать траектории.")
 
 
 def show_result(run: Run) -> None:
@@ -698,6 +790,8 @@ def show_result(run: Run) -> None:
                 f"Время импульса: {metrics['impulse_t_s']:.3f} с",
             )
 
+    if result.status is status.NO_FEASIBLE_CANDIDATE:
+        _show_alternatives(run)
     show_charts(run)
     st.download_button(
         "Скачать JSON-отчёт",
