@@ -1,6 +1,5 @@
 """Интерфейс расчёта сближений и импульсных манёвров OrbitGuard."""
 
-import json
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
@@ -10,7 +9,6 @@ import numpy as np
 import plotly.graph_objects as go
 import streamlit as st
 
-from orbitguard import catalog as fleet
 from orbitguard import models
 from orbitguard.constants import EARTH_RADIUS_M
 from orbitguard.maneuver import build_rtn_candidates, search_maneuver
@@ -20,10 +18,6 @@ from orbitguard.scenarios import load_scenario, scenario_paths
 
 
 SCENARIO_DIR = Path(__file__).resolve().parent / "scenarios"
-CATALOG_PATH = Path(__file__).resolve().parent / "catalogs" / "demo"
-KIND_LABELS = {
-    "debris": "обломок", "satellite": "спутник", "rocket_body": "ступень",
-}
 SCENARIO_LABELS = {
     "safe_flyby": "Безопасный пролёт",
     "dangerous_feasible": "Опасное сближение",
@@ -865,124 +859,10 @@ def settings(scenario: models.Scenario) -> tuple[dict, bool]:
     }, st.button("Рассчитать", type="primary")
 
 
-def _fmt_m(approach: models.Approach | None, radius_m: float) -> str:
-    """Точная дистанция в метрах или граница скрининга.
-
-    Args:
-        approach: Сближение или None, если объект дальше радиуса.
-        radius_m: Радиус скрининга, м.
-
-    Returns:
-        Текст для таблицы.
-    """
-    if approach is None:
-        return f"> {radius_m / METERS_PER_KM:g} км"
-    return f"{approach.distance_m:,.0f}"
-
-
-def _fmt_impulse(impulse: models.Impulse | None,
-                 checks: tuple[fleet.CandidateCheck, ...] = ()) -> str:
-    """Короткое описание импульса с направлением вдоль орбиты.
-
-    Args:
-        impulse: Импульс или None.
-        checks: Журнал кандидатов с компонентами RTN.
-
-    Returns:
-        Текст «Δv ±T при t».
-    """
-    if impulse is None:
-        return "—"
-    along = next((c.rtn_mps[1] for c in checks if c.impulse is impulse), None)
-    sign = "" if along is None else (" +T" if along > 0 else " −T")
-    return f"{impulse.dv_mps:.3f} м/с{sign} при t = {impulse.t_s:g} с"
-
-
-def show_catalog() -> None:
-    """Прототип: скрининг каталога и выбор манёвра с учётом соседей."""
-    st.info(
-        "Прототип расширения. Синтетический каталог: tools/build_catalog.py "
-        "--count N. Скрининг аналитический (Кеплер), точный расчёт RK45 "
-        "только для подозрительных пар. Дистанции детерминированные, "
-        "это не вероятность столкновения."
-    )
-    try:
-        cat = fleet.load_catalog(CATALOG_PATH)
-    except (ValueError, OSError, KeyError) as exc:
-        st.error(f"Не удалось загрузить каталог: {exc}")
-        return
-    st.caption(
-        f"{cat.name}: {len(cat.ids):,} объектов · порог "
-        f"{cat.base.safe_distance_m:g} м · горизонт {cat.base.horizon_s:g} с"
-    )
-    if st.button("Проверить каталог и подобрать манёвр", type="primary"):
-        with st.spinner("Фильтр по высотам, скрининг и перебор манёвров…"):
-            st.session_state["fleet"] = fleet.select_maneuver(cat)
-    result = st.session_state.get("fleet")
-    if result is None:
-        return
-
-    checks = result.checks
-    status = models.Status
-    if result.status is status.FEASIBLE:
-        st.success(f"Выбран манёвр: {_fmt_impulse(result.best, checks)}.")
-    elif result.status is status.ALREADY_SAFE:
-        st.success("Опасных сближений с каталогом нет.")
-    elif result.status is status.NO_FEASIBLE_CANDIDATE:
-        st.warning("Все кандидаты создают сближение ближе порога.")
-    else:
-        st.error(result.message)
-    if result.naive is not None and result.naive is not result.best:
-        st.caption(
-            "Без учёта соседей был бы выбран "
-            f"{_fmt_impulse(result.naive, checks)}; он создаёт новое "
-            "сближение."
-        )
-    stats = result.stats
-    if stats is not None:
-        columns = st.columns(4)
-        columns[0].metric("В каталоге", f"{stats.total:,}")
-        columns[1].metric("После фильтра высот", f"{stats.after_altitude:,}")
-        columns[2].metric("Ближе радиуса скрининга", f"{stats.flagged:,}")
-        columns[3].metric("Угрозы", len(result.threats))
-        radius = stats.screen_radius_m
-    else:
-        radius = 0.0
-
-    st.subheader("Сосед → минимум до/после, м")
-    st.dataframe([{
-        "Объект": row.name,
-        "Тип": KIND_LABELS.get(row.kind, row.kind),
-        "Высоты, км": f"{row.band_km[0]:,.0f}–{row.band_km[1]:,.0f}",
-        "Минимум до": _fmt_m(row.before, radius),
-        "Минимум после": _fmt_m(row.after, radius),
-    } for row in result.rows], hide_index=True, use_container_width=True)
-
-    rejected = [check for check in checks if not check.admissible]
-    with st.expander(f"Отклонённые кандидаты: {len(rejected)}"):
-        st.dataframe([{
-            "Импульс": _fmt_impulse(check.impulse, checks),
-            "Ближайший": check.worst_name or "—",
-            "Минимум, м": _fmt_m(check.worst, radius),
-            "Причина": check.reason,
-        } for check in rejected], hide_index=True, use_container_width=True)
-    st.download_button(
-        "Скачать JSON-отчёт каталога",
-        json.dumps(fleet.report(cat, result), ensure_ascii=False, indent=2),
-        file_name=f"{cat.name}-result.json", mime="application/json",
-    )
-
-
 def main() -> None:
     """Запускает интерфейс Streamlit."""
     st.set_page_config(page_title="OrbitGuard", layout="wide")
     st.title("OrbitGuard")
-    mode = st.sidebar.radio(
-        "Режим", ("Пара объектов", "Каталог (прототип)"), horizontal=True,
-    )
-    if mode != "Пара объектов":
-        show_catalog()
-        return
     paths = scenario_paths(SCENARIO_DIR)
     if not paths:
         st.error("В папке scenarios нет доступных сценариев.")
@@ -1029,4 +909,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    st.navigation([
+        st.Page(main, title="Анализ пары", default=True),
+        st.Page("pages/extra_features.py", title="Доп. функции"),
+    ]).run()

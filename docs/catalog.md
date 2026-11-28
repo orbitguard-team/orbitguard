@@ -1,8 +1,8 @@
 # Прототип: скрининг каталога и манёвр с учётом соседей
 
-Расширение сверх задания MVP, ветка не для merge в main без отдельного решения команды.
-Код: `src/orbitguard/catalog.py`, генератор: `tools/build_catalog.py`, UI: режим
-«Каталог (прототип)» в `app.py`.
+Расширение сверх задания MVP, вынесено на отдельную страницу «Доп. функции», основной экран не меняется.
+Код: `src/orbitguard/catalog.py`, генератор: `tools/build_catalog.py`, UI: страница
+«Доп. функции» (`pages/extra_features.py`).
 
 ## Поток данных
 
@@ -55,7 +55,7 @@
 
 - Больше синтетики: `python tools/build_catalog.py --count 100000 --seed 7 --out catalogs/big`.
   100 тыс. объектов строятся и проверяются примерно за 1,5 мин. В приложении путь каталога
-  задан в `CATALOG_PATH` (`app.py`).
+  задан в `CATALOG_PATH` (`pages/extra_features.py`).
 - Свои данные: сохранить массивы через `catalog.save_catalog(папка, name=..., base_scenario=...,
   ids=..., kinds=..., states=..., params=...)`. `states` — (N, 6) ECI-J2000, м и м/с, на эпохе
   базового сценария. Для TLE сначала SGP4 на эту эпоху (пакет `sgp4`, в стек MVP не входит).
