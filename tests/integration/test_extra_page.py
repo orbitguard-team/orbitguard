@@ -15,10 +15,10 @@ def test_extra_page_selects_maneuver_with_neighbors():
     assert not page.exception
     page.button[0].click().run()
     assert not page.exception
-    assert "Рекомендуемый манёвр:** Δv = 0.100 м/с" in page.success[0].value
+    assert "Рекомендуем: ускорить на 0.100 м/с" in page.success[0].value
     assert any("Поиск в два этапа" in m.value for m in page.markdown)
-    assert "Если смотреть только на угрозу" in page.info[0].value
+    assert any("Другой момент" in m.value for m in page.markdown)
     assert any("Отбор объектов" in m.value for m in page.markdown)
     assert len(page.dataframe) == 2
     choices = page.dataframe[0].value
-    assert (choices["Итог"] == "⭐ выбран").sum() == 1
+    assert (choices["Итог"] == "⭐ выбран").sum() == 1\n    assert "Запас к порогу" in choices.columns\n    assert "Когда" in choices.columns
