@@ -31,6 +31,7 @@ import dataclasses
 import json
 import math
 import pathlib
+import sqlite3
 from collections.abc import Sequence
 from typing import Any
 
@@ -61,6 +62,7 @@ FINE_FRACTIONS = tuple(i / 10 for i in range(1, 11))
 TIME_SAMPLES = 3
 BUDGET_FRACTIONS = (0.2, 0.5, 1.0)
 DIRECTIONS_RTN = ((0.0, 1.0, 0.0), (0.0, -1.0, 0.0))
+SQLITE_SCHEMA_VERSION = 1
 
 
 @dataclasses.dataclass(frozen=True)
@@ -751,6 +753,179 @@ def load_catalog(directory: str | pathlib.Path) -> Catalog:
         {int(k): v for k, v in meta.get("names", {}).items()},
         meta.get("source", ""),
     )
+
+
+def save_catalog_sqlite(path: str | pathlib.Path, catalog: Catalog, *,
+                        base_scenario: str) -> None:
+    """Сохраняет каталог в SQLite с состояниями ECI в СИ.
+
+    База предназначена для компактных демо-каталогов. Для больших наборов
+    ``.npy`` с mmap остаётся более подходящим форматом хранения.
+
+    Args:
+        path: Путь к файлу базы.
+        catalog: Данные каталога и метаданные объектов.
+        base_scenario: Путь к сценарию относительно файла базы.
+
+    Raises:
+        ValueError: Некорректные типы или нечисловые состояния.
+        OSError: Файл базы недоступен.
+        sqlite3.Error: Ошибка записи SQLite.
+    """
+    path = pathlib.Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    states = np.asarray(catalog.states, dtype=np.float64)
+    ids = np.asarray(catalog.ids, dtype=np.int64)
+    kinds = np.asarray(catalog.kinds, dtype=np.int64)
+    params = (None if catalog.params is None
+              else np.asarray(catalog.params, dtype=np.float64))
+    if (states.shape != (len(ids), 6) or kinds.shape != (len(ids),)
+            or (params is not None and params.shape != (len(ids), 3))):
+        raise ValueError("Размеры массива каталога не совпадают")
+    if (not np.isfinite(states).all() or np.any(kinds < 0)
+            or np.any(kinds >= len(KINDS))):
+        raise ValueError("Каталог содержит некорректные состояния или типы")
+    if params is not None and not np.isfinite(params).all():
+        raise ValueError("Параметры объектов должны быть конечными числами")
+
+    metadata = {
+        "schema_version": str(SQLITE_SCHEMA_VERSION),
+        "name": catalog.name,
+        "base_scenario": base_scenario,
+        "epoch_utc": catalog.base.epoch.isoformat(),
+        "synthetic": "true",
+        "source": catalog.source,
+        "frame": "ECI-J2000",
+        "position_unit": "m",
+        "velocity_unit": "m/s",
+        "time_unit": "s",
+        "count": str(len(ids)),
+    }
+    rows = []
+    for index, ident in enumerate(ids):
+        physics = ((None, None, None) if params is None
+                   else tuple(float(x) for x in params[index]))
+        rows.append((
+            index, int(ident), KINDS[int(kinds[index])],
+            catalog.label(index), *map(float, states[index]), *physics,
+        ))
+
+    with sqlite3.connect(path) as connection:
+        connection.execute("PRAGMA user_version = 1")
+        connection.executescript("""
+            DROP TABLE IF EXISTS catalog_objects;
+            DROP TABLE IF EXISTS catalog_metadata;
+            CREATE TABLE catalog_metadata (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            CREATE TABLE catalog_objects (
+                catalog_order INTEGER NOT NULL UNIQUE,
+                object_id INTEGER PRIMARY KEY,
+                kind TEXT NOT NULL CHECK(kind IN
+                    ('debris', 'satellite', 'rocket_body')),
+                name TEXT NOT NULL,
+                rx_m REAL NOT NULL, ry_m REAL NOT NULL, rz_m REAL NOT NULL,
+                vx_mps REAL NOT NULL, vy_mps REAL NOT NULL, vz_mps REAL NOT NULL,
+                mass_kg REAL, area_m2 REAL, cd REAL,
+                CHECK ((mass_kg IS NULL AND area_m2 IS NULL AND cd IS NULL)
+                    OR (mass_kg IS NOT NULL AND area_m2 IS NOT NULL
+                    AND cd IS NOT NULL))
+            );
+            CREATE INDEX catalog_objects_kind_idx ON catalog_objects(kind);
+        """)
+        connection.executemany(
+            "INSERT INTO catalog_metadata(key, value) VALUES (?, ?)",
+            metadata.items(),
+        )
+        connection.executemany(
+            """INSERT INTO catalog_objects(
+                catalog_order, object_id, kind, name, rx_m, ry_m, rz_m,
+                vx_mps, vy_mps, vz_mps, mass_kg, area_m2, cd
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            rows,
+        )
+
+
+def load_catalog_sqlite(path: str | pathlib.Path) -> Catalog:
+    """Читает SQLite-каталог и возвращает общий интерфейс Catalog.
+
+    Данные преобразуются в массивы, совместимые с текущим векторным
+    скринингом. Использовать этот загрузчик для миллионов строк не следует:
+    в таком случае нужно оставить потоковое чтение через mmap.
+
+    Args:
+        path: SQLite-файл с таблицами catalog_metadata и catalog_objects.
+
+    Returns:
+        Каталог с базовым сценарием.
+
+    Raises:
+        ValueError: Неподдерживаемая схема, пустой/неполный каталог.
+        OSError: Файл базы или сценарий недоступен.
+        sqlite3.Error: База повреждена или имеет неверную структуру.
+    """
+    path = pathlib.Path(path)
+    with sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True) as connection:
+        version = connection.execute("PRAGMA user_version").fetchone()[0]
+        if version != SQLITE_SCHEMA_VERSION:
+            raise ValueError(
+                f"Версия SQLite-каталога {version}; ожидается "
+                f"{SQLITE_SCHEMA_VERSION}"
+            )
+        metadata = dict(connection.execute(
+            "SELECT key, value FROM catalog_metadata"))
+        required = {"schema_version", "name", "base_scenario", "epoch_utc",
+                    "synthetic", "source", "frame", "position_unit",
+                    "velocity_unit", "time_unit", "count"}
+        missing = required - metadata.keys()
+        if missing:
+            raise ValueError("В метаданных SQLite-каталога нет полей: "
+                             + ", ".join(sorted(missing)))
+        if metadata["schema_version"] != str(SQLITE_SCHEMA_VERSION):
+            raise ValueError("Версия схемы в метаданных не совпадает")
+        if (metadata["frame"] != "ECI-J2000"
+                or metadata["position_unit"] != "m"
+                or metadata["velocity_unit"] != "m/s"
+                or metadata["time_unit"] != "s"):
+            raise ValueError("Каталог должен хранить ECI-J2000, м, м/с и секунды")
+        rows = connection.execute(
+            """SELECT object_id, kind, name, rx_m, ry_m, rz_m,
+                      vx_mps, vy_mps, vz_mps, mass_kg, area_m2, cd
+               FROM catalog_objects ORDER BY catalog_order""").fetchall()
+
+    if not rows:
+        raise ValueError("SQLite-каталог пуст")
+    if int(metadata["count"]) != len(rows):
+        raise ValueError("Число объектов не совпадает с метаданными")
+    kind_to_code = {kind: index for index, kind in enumerate(KINDS)}
+    try:
+        ids = np.asarray([row[0] for row in rows], dtype=np.int64)
+        kinds = np.asarray([kind_to_code[row[1]] for row in rows],
+                           dtype=np.int8)
+        states = np.asarray([row[3:9] for row in rows], dtype=np.float64)
+        physics = [row[9:12] for row in rows]
+        names = {int(row[0]): str(row[2]) for row in rows}
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("В SQLite-каталоге есть некорректные записи") from exc
+    if not np.isfinite(states).all():
+        raise ValueError("В SQLite-каталоге есть нечисловое состояние")
+    has_params = [all(value is not None for value in row) for row in physics]
+    if any(has_params) and not all(has_params):
+        raise ValueError("Параметры тела должны быть заполнены у всех объектов")
+    params = (np.asarray(physics, dtype=np.float64) if all(has_params)
+              else None)
+    if params is not None and not np.isfinite(params).all():
+        raise ValueError("Параметры объектов должны быть конечными числами")
+    base_path = path.parent / metadata["base_scenario"]
+    base = load_scenario(base_path)
+    if metadata["epoch_utc"] != base.epoch.isoformat():
+        raise ValueError("Эпоха каталога не совпадает с базовым сценарием")
+    return Catalog(
+        metadata["name"], base, ids, kinds, states,
+        params, names, metadata["source"],
+    )
+
 
 
 def _approach(item: models.Approach | None) -> dict[str, float] | None:
