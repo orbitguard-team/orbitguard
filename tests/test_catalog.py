@@ -397,3 +397,30 @@ def _margin(check: catalog.CandidateCheck) -> float:
         Дистанция, м.
     """
     return check.worst.distance_m if check.worst else math.inf
+
+
+def test_refinement_rescues_when_coarse_grid_has_no_safe_option():
+    """Сквозной случай: на грубой сетке безопасных нет, уточнение находит.
+
+    Демо-каталог с узким окном 5700–6500 с и Δv_max = 0,1 м/с: грубая
+    сетка проверяет только 5700 и 6500 с, оба момента опасны. Безопасный
+    участок (около 5850–6300 с) лежит между ними, его находит уточнение
+    вокруг вариантов, подошедших ближе всего к порогу.
+    """
+    cat = catalog.load_catalog(DEMO)
+    limits = models.ManeuverLimits(0.1, 5_700.0, 6_500.0)
+    cat = dataclasses.replace(
+        cat, base=dataclasses.replace(cat.base, limits=limits))
+    result = catalog.select_maneuver(cat)
+    coarse = [c for c in result.checks if c.stage == "грубая сетка"]
+    fine = [c for c in result.checks if c.stage == "уточнение"]
+    assert {c.impulse.t_s for c in coarse} == {5_700.0, 6_500.0}
+    assert not any(c.admissible for c in coarse)
+    assert result.status is models.Status.FEASIBLE
+    chosen = next(c for c in result.checks if c.impulse is result.best)
+    assert chosen.stage == "уточнение"
+    assert limits.t_earliest_s < chosen.impulse.t_s < limits.t_latest_s
+    assert _margin(chosen) > cat.base.safe_distance_m
+    coarse_dv = {round(c.impulse.dv_mps, 6) for c in coarse}
+    assert {round(c.impulse.dv_mps, 6) for c in fine} <= coarse_dv | {
+        round(limits.dv_max_mps * f, 6) for f in catalog.FINE_FRACTIONS}
