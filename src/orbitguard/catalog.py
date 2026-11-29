@@ -3,10 +3,8 @@
 Расширение сверх задания MVP. Поток данных рассчитан на каталог любого
 размера (десятки тысяч спутников, миллионы фрагментов):
 
-1. Каталог — папка с массивами .npy (``states.npy`` (N, 6) в ECI-J2000 на
-   эпохе базового сценария, ``ids.npy``, ``kinds.npy``, ``params.npy``) и
-   ``meta.json``. Массивы читаются через mmap и обрабатываются чанками,
-   поэтому весь каталог в память не загружается.
+1. Большие каталоги хранятся в массивах .npy (ECI-J2000, СИ);
+   mmap позволяет читать данные чанками. Для демо поддерживается SQLite.
 2. Грубый фильтр: высоты перигея и апогея (задача двух тел) векторно.
    Объект остаётся, если его диапазон высот пересекает диапазон спутника
    с запасом.
@@ -144,6 +142,7 @@ class NeighborRow:
     """Строка таблицы «сосед → минимум до/после», дистанции точные, м.
 
     None означает, что скрининг не нашёл этот объект ближе радиуса.
+    index — индекс объекта в каталоге.
     """
 
     name: str
@@ -151,6 +150,7 @@ class NeighborRow:
     band_km: tuple[float, float]
     before: models.Approach | None
     after: models.Approach | None
+    index: int = -1
 
 
 @dataclasses.dataclass(frozen=True)
@@ -576,6 +576,7 @@ def select_maneuver(  # pylint: disable=too-many-locals,too-many-statements
                 (float(band[0]), float(band[1])),
                 before[index].closest if index in before else None,
                 after[index].closest if after and index in after else None,
+                index,
             ))
         return tuple(table)
 
@@ -602,7 +603,7 @@ def select_maneuver(  # pylint: disable=too-many-locals,too-many-statements
             reason = ""
             if not limits.t_earliest_s <= impulse.t_s <= limits.t_latest_s:
                 reason = "Время импульса вне окна манёвра"
-            elif impulse.dv_mps > limits.dv_max_mps:
+            elif limits.exceeds_dv(impulse.dv_mps):
                 reason = "Превышен предел Δv"
             else:
                 try:

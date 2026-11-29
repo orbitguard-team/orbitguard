@@ -6,7 +6,9 @@
 активный спутник, проходящий в 300 м от траектории после манёвра,
 выбранного без учёта соседей. Выбор с учётом каталога должен его отвергнуть.
 
-Все орбиты синтетические, модель центрального поля.
+Все орбиты синтетические. Ловушка строится обратным численным переносом
+с моделью сил базового сценария (J2, атмосфера, Луна, Солнце), поэтому
+эффект сохраняется при расчёте с этими возмущениями.
 
 Запуск: python tools/build_catalog.py [--count N] [--out DIR] [--seed S]
 """
@@ -21,7 +23,6 @@ import sys
 import numpy as np
 
 import build_scenarios as bs
-import twobody_reference as ref
 from orbitguard import catalog, models, propagation, scenarios
 from orbitguard.constants import EARTH_RADIUS_M, MU_EARTH_M3_S2
 
@@ -30,11 +31,17 @@ DEFAULT_OUT = bs.ROOT / "catalogs" / "demo"
 PRIMARY_ID, TRAP_ID = 90_001, 90_100
 MAX_TRAPS = 3
 TRAP_TIMES_S = (13_800.0, 13_200.0, 12_600.0, 11_700.0)
+TRAP_MISS_M = 300.0
+# Без манёвра ловушка дальше порога хотя бы в столько раз. Встречи под
+# большим углом: смещение вдоль орбиты почти параллельно v_rel и мало
+# меняет промах, поэтому запас 1.2, а не больше.
+TRAP_CLEAR_FACTOR = 1.2
 TRAP_ORBIT = bs.OrbitShape(perigee_alt_m=400e3, apogee_alt_m=450e3,
                            inclination_deg=97.4)
 PHYSICS = {  # mass_kg, area_m2, cd по типу KINDS
     0: (0.4, 0.03, 2.2), 1: (150.0, 1.5, 2.2), 2: (1_500.0, 12.0, 2.2),
 }
+TRAP_PHYSICS = dict(zip(("mass_kg", "area_m2", "cd"), PHYSICS[1]))
 # Доли населения: оболочка спутника, прочий LEO, MEO, GEO, GTO.
 MIX = (0.10, 0.80, 0.04, 0.04, 0.02)
 INCLINATIONS_DEG = (51.6, 53.0, 65.0, 82.6, 86.4, 97.5, 98.6)
@@ -130,9 +137,37 @@ def _with(cat: catalog.Catalog, kind: int, state: np.ndarray,
         names={**cat.names, ident: name})
 
 
-def _trap_state(base: models.Scenario, impulse: models.Impulse,
+def _away_angle_deg(sat: np.ndarray, debris_v_mps: np.ndarray,
+                    away: np.ndarray) -> float:
+    """Угол промаха, направленного по проекции away на плоскость встречи.
+
+    Оси те же, что в build_scenarios: «радиальная» ось — проекция
+    направления на спутник на плоскость, перпендикулярную относительной
+    скорости, вторая — v_rel × первая.
+
+    Args:
+        sat: Состояние спутника в момент встречи (6,).
+        debris_v_mps: Скорость объекта (3,), м/с.
+        away: Направление (3,), от которого промах уводит объект.
+
+    Returns:
+        miss_angle_deg для bs.Encounter.
+    """
+    axis_v = sat[3:] - debris_v_mps
+    axis_v = axis_v / np.linalg.norm(axis_v)
+    unit = sat[:3] / np.linalg.norm(sat[:3])
+    axis_r = unit - (unit @ axis_v) * axis_v
+    axis_r = axis_r / np.linalg.norm(axis_r)
+    return math.degrees(math.atan2(away @ np.cross(axis_v, axis_r),
+                                   away @ axis_r))
+
+
+def trap_state(base: models.Scenario, impulse: models.Impulse,
                 t_s: float) -> np.ndarray:
     """Состояние на эпохе объекта в 300 м от спутника после impulse в t_s.
+
+    Промах направлен от траектории без манёвра: так ловушка дальше всего
+    от спутника, пока манёвра нет.
 
     Args:
         base: Базовый сценарий.
@@ -142,14 +177,22 @@ def _trap_state(base: models.Scenario, impulse: models.Impulse,
     Returns:
         Состояние (6,) на эпохе.
     """
+    span = (0.0, base.horizon_s)
+    nominal = propagation.propagate(
+        base.satellite, base.epoch, span, base.forces,
+        numerics=base.numerics).state_at(t_s)
     after = propagation.propagate(
-        base.satellite, base.epoch, (0.0, base.horizon_s), base.forces,
-        numerics=base.numerics, impulses=(impulse,))
-    encounter = bs.Encounter(tca_s=t_s, debris_orbit=TRAP_ORBIT,
-                             debris_descending=False, debris_outbound=True,
-                             miss_m=300.0, miss_angle_deg=30.0)
-    at_t = bs.debris_state_at_tca(after.state_at(t_s), encounter)
-    return ref.kepler(at_t, -t_s)[0]
+        base.satellite, base.epoch, span, base.forces,
+        numerics=base.numerics, impulses=(impulse,)).state_at(t_s)
+    probe = bs.Encounter(tca_s=t_s, debris_orbit=TRAP_ORBIT,
+                         debris_descending=False, debris_outbound=True,
+                         miss_m=0.0, miss_angle_deg=0.0)
+    velocity = bs.debris_state_at_tca(after, probe)[3:]
+    angle = _away_angle_deg(after, velocity, after[:3] - nominal[:3])
+    encounter = dataclasses.replace(probe, miss_m=TRAP_MISS_M,
+                                    miss_angle_deg=angle)
+    at_t = bs.debris_state_at_tca(after, encounter)
+    return bs.shift_state(at_t, TRAP_PHYSICS, t_s, 0.0)
 
 
 def build(count: int, seed: int
@@ -173,13 +216,13 @@ def build(count: int, seed: int
         "demo", base, np.arange(1, count + 1), kinds, states,
         np.array([PHYSICS[int(k)] for k in kinds]).reshape(-1, 3),
         source=(f"Синтетический каталог прототипа: tools/build_catalog.py, "
-                f"N={count}, seed={seed}, центральное поле."))
+                f"N={count}, seed={seed}, ловушки — с моделью сил сценария."))
     plain = _with(plain, 0, base.debris.state0, PRIMARY_ID,
                   "Фрагмент i=82.6° №1 (главная угроза)")
     first = catalog.select_maneuver(plain)
     if first.status is not models.Status.FEASIBLE:
         raise RuntimeError(f"Без ловушки статус {first.status.value}")
-    cat, result, target = plain, first, first.best
+    cat, result, target = plain, first, first.naive
     for number in range(1, MAX_TRAPS + 1):
         cat, result = _add_trap(cat, target, number)
         if result.status is not models.Status.FEASIBLE:
@@ -209,14 +252,15 @@ def _add_trap(cat: catalog.Catalog, target: models.Impulse, number: int
     base = cat.base
     for t_s in TRAP_TIMES_S:
         name = f"Активный спутник SSO-{number + 1} (ловушка)"
-        trial = _with(cat, 1, _trap_state(base, target, t_s),
+        trial = _with(cat, 1, trap_state(base, target, t_s),
                       TRAP_ID + number, name)
         result = catalog.select_maneuver(trial)
         trap = next((r for r in result.rows if r.name == name), None)
         if (result.status is models.Status.FEASIBLE
                 and not _same(result.best, target)
                 and (trap is None or trap.before is None
-                     or trap.before.distance_m > 1.5 * base.safe_distance_m)):
+                     or trap.before.distance_m
+                         > TRAP_CLEAR_FACTOR * base.safe_distance_m)):
             return trial, result
     raise RuntimeError("Не удалось построить ловушку")
 

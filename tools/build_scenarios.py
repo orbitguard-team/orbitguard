@@ -2,14 +2,16 @@
 
 Сценарии строятся обратным расчётом от заданной геометрии сближения:
 задаются орбита спутника, момент сближения (TCA), орбита фрагмента и вектор
-промаха в плоскости, перпендикулярной относительной скорости. Состояния
-переносятся на эпоху сценария аналитически (tools/twobody_reference.py:
-задача двух тел, универсальная переменная Кеплера), независимо от
-численного интегратора OG-02.
+промаха в плоскости, перпендикулярной относительной скорости. Геометрия в
+TCA задаётся аналитически (tools/twobody_reference.py: оскулирующие
+элементы), а состояния переносятся на эпоху сценария численно с полной
+моделью сил FORCES: J2, атмосфера, Луна и Солнце (интегратор DOP853 с
+жёсткими допусками на функциях сил OG-02). Поэтому заданное сближение
+существует при включённых по умолчанию возмущениях; при их отключении
+геометрия сдвинется (J2 за 3 ч — десятки километров).
 
-Модель сил сценариев — центральное поле. При включении J2, атмосферы,
-Луны или Солнца геометрия изменится: сценарий нужно строить заново с той же
-моделью сил, что и в расчёте.
+Проверки генератора — численный расчёт OG-02/OG-03 (RK45 и
+find_closest_approach), а не повтор обратного переноса.
 
 Запуск из корня репозитория:
     python tools/build_scenarios.py           # записать scenarios/*.json
@@ -28,10 +30,11 @@ import sys
 from typing import Any
 
 import numpy as np
-from scipy import optimize
+from scipy import integrate, optimize
 
 import twobody_reference as ref
-from orbitguard import models, scenarios
+from orbitguard import conjunction, models, propagation, scenarios
+from orbitguard.forces import drag, gravity, third_body
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 OUT_DIR = ROOT / "scenarios"
@@ -43,11 +46,22 @@ OUT_DIR = ROOT / "scenarios"
 TIME_TOL_S = 0.01
 DISTANCE_TOL_M = 1.0
 # Совпадение файла и генератора: разные libm и порядок операций дают
-# разницу в младших битах. Положения ~7e6 м после переноса на часы
-# воспроизводятся до ~1e-7 м, поэтому допуск абсолютный — 1 мкм (и 1 мкм/с),
+# разницу в младших битах, а адаптивный шаг обратного интегрирования на
+# часы может её усилить. Допуск абсолютный — 0.1 мм (и 0.1 мм/с),
 # физически пренебрежимый по сравнению с допуском сравнения 1 м.
 CHECK_REL_TOL = 1e-12
-CHECK_ABS_TOL = 1e-6
+CHECK_ABS_TOL = 1e-4
+# Шум 3e-16 во входах обратного переноса менял положение до 0,5 мм.
+# Сохраняем запас для состояния на эпоху при смене платформы/libm.
+CHECK_POSITION_TOL_M = 1e-2
+CHECK_VELOCITY_TOL_MPS = 1e-2
+# Обратный перенос DOP853: ошибка ≪ 1 мм за 3 ч, т. е. много меньше
+# ошибки RK45 сценария (rtol 1e-10) и допуска DISTANCE_TOL_M.
+SHIFT_RTOL = 1e-13
+SHIFT_ATOL = 1e-9
+# Граница смещения late_warning в полной модели сил: шаг узлов по моменту
+# импульса, с. Между узлами учитывается норма разности Φ_rv соседей.
+PERTURBED_BOUND_STEP_S = 10.0
 
 
 # ---------------------------------------------------------------------------
@@ -222,20 +236,118 @@ WITNESS_T_S = 0.0
 WITNESS_DV_RTN_MPS = np.array([0.0, 0.1, 0.0])
 # Справочные моменты для таблицы наименьшего Δv вдоль орбиты.
 REFERENCE_BURN_TIMES_S = (0.0, 5_400.0, NOMINAL_LIMITS.t_latest_s)
-DV_SCAN_STEP_MPS = 0.002
+DV_SCAN_STEP_MPS = 0.01
 NEAR_TCA_WINDOW_S = 600.0
 
 SATELLITE_NAME = "6U CubeSat (синтетический)"
 SATELLITE_PHYSICS = {"mass_kg": 10.0, "area_m2": 0.071, "cd": 2.2}
 DEBRIS_PHYSICS = {"mass_kg": 0.4, "area_m2": 0.03, "cd": 2.2}
-FORCES = models.ForceModel()
+# Модель сил по умолчанию: всё, что поддерживает OG-02.
+FORCES = models.ForceModel(j2=True, drag=True, moon=True, sun=True)
 NUMERICS = models.Numerics()
 
 SOURCE_COMMON = (
     "Синтетический сценарий OG-06: построен tools/build_scenarios.py "
-    "обратным расчётом от заданной геометрии сближения в модели "
-    "центрального поля (задача двух тел); описание и источники "
-    "параметров — docs/scenarios.md. ")
+    "обратным расчётом от заданной геометрии сближения с моделью сил "
+    "J2 + атмосфера + Луна + Солнце (численный перенос на эпоху); "
+    "описание и источники параметров — docs/scenarios.md. ")
+
+
+_ACCELERATIONS = (("j2", gravity.accel_j2), ("drag", drag.accel_drag),
+                  ("moon", third_body.accel_moon),
+                  ("sun", third_body.accel_sun))
+
+
+def shift_state(state: np.ndarray, physics: dict[str, float],
+                from_s: float, to_s: float) -> np.ndarray:
+    """Численный перенос состояния с моделью сил FORCES (вперёд и назад).
+
+    Время отсчитывается от EPOCH. Ускорения — функции сил OG-02,
+    интегратор — DOP853 с допусками SHIFT_RTOL и SHIFT_ATOL.
+
+    Args:
+        state: Состояние (6,) в момент from_s, м и м/с, ECI.
+        physics: mass_kg, area_m2 и cd объекта.
+        from_s: Исходный момент, с от EPOCH.
+        to_s: Конечный момент, с от EPOCH.
+
+    Returns:
+        Состояние (6,) в момент to_s.
+
+    Raises:
+        ArithmeticError: Интегратор не справился.
+    """
+    state = np.asarray(state, dtype=float)
+    if from_s == to_s:
+        return state.copy()
+    context = models.ForceContext(
+        EPOCH, models.SpaceObject("перенос", state, **physics), FORCES)
+    accelerations = tuple(accel for name, accel in _ACCELERATIONS
+                          if getattr(FORCES, name))
+
+    def rhs(t_s: float, current: np.ndarray) -> np.ndarray:
+        """Правая часть ОДУ.
+
+        Args:
+            t_s: Время от EPOCH, с.
+            current: Состояние (6,).
+
+        Returns:
+            Производная состояния (6,).
+        """
+        r_m, v_mps = current[:3], current[3:]
+        accel = propagation.accel_central(t_s, r_m, v_mps, context)
+        for item in accelerations:
+            accel = accel + item(t_s, r_m, v_mps, context)
+        return np.concatenate((v_mps, accel))
+
+    solution = integrate.solve_ivp(rhs, (from_s, to_s), state,
+                                   method="DOP853", rtol=SHIFT_RTOL,
+                                   atol=SHIFT_ATOL)
+    if not solution.success:
+        raise ArithmeticError(solution.message)
+    return solution.y[:, -1].copy()
+
+
+def _body(state: np.ndarray, physics: dict[str, float]) -> models.SpaceObject:
+    """Объект сценария для численного расчёта.
+
+    Args:
+        state: Начальное состояние (6,).
+        physics: mass_kg, area_m2 и cd.
+
+    Returns:
+        Объект с именем-заглушкой.
+    """
+    return models.SpaceObject("проверка", state, **physics)
+
+
+def numeric_closest(sat0: np.ndarray, deb0: np.ndarray, horizon_s: float, *,
+                    epoch: datetime.datetime = EPOCH,
+                    impulse: models.Impulse | None = None,
+                    window: tuple[float, float] | None = None
+                    ) -> models.ConjunctionResult:
+    """Сближение по RK45 OG-02 и поиску OG-03 с моделью сил FORCES.
+
+    Args:
+        sat0: Состояние спутника на epoch (6,).
+        deb0: Состояние фрагмента на epoch (6,).
+        horizon_s: Горизонт распространения, с.
+        epoch: Эпоха начальных состояний.
+        impulse: Импульс спутника или None.
+        window: Интервал поиска; по умолчанию весь горизонт.
+
+    Returns:
+        Результат find_closest_approach.
+    """
+    span = (0.0, horizon_s)
+    sat = propagation.propagate(
+        _body(sat0, SATELLITE_PHYSICS), epoch, span, FORCES,
+        numerics=NUMERICS, impulses=() if impulse is None else (impulse,))
+    deb = propagation.propagate(_body(deb0, DEBRIS_PHYSICS), epoch, span,
+                                FORCES, numerics=NUMERICS)
+    return conjunction.find_closest_approach(
+        sat, deb, SAFE_DISTANCE_M, window or span, numerics=NUMERICS)
 
 
 def satellite_state_at_epoch() -> np.ndarray:
@@ -249,22 +361,39 @@ def satellite_state_at_epoch() -> np.ndarray:
         math.radians(SAT_ORBIT.inclination_deg), math.radians(SAT_RAAN_DEG),
         math.radians(SAT_ARGP_DEG),
         math.radians(SAT_TRUE_ANOMALY_AT_TCA_DEG))
-    return ref.kepler(at_tca, -MAIN_TCA_S)[0]
+    return shift_state(at_tca, SATELLITE_PHYSICS, MAIN_TCA_S, 0.0)
 
 
-def debris_state_at_epoch(sat_epoch: np.ndarray,
-                          enc: Encounter) -> np.ndarray:
-    """Состояние фрагмента на EPOCH для сближения enc.
+def encounter_states(sat_epoch: np.ndarray, enc: Encounter
+                     ) -> tuple[np.ndarray, np.ndarray]:
+    """Состояния спутника и фрагмента в TCA сближения enc.
 
     Args:
         sat_epoch: Состояние спутника на EPOCH (6,).
         enc: Сближение.
 
     Returns:
-        Состояние фрагмента (6,), м и м/с, ECI.
+        Состояния спутника и фрагмента в TCA (6,), м и м/с.
     """
-    sat_tca = ref.kepler(sat_epoch, enc.tca_s)[0]
-    return ref.kepler(debris_state_at_tca(sat_tca, enc), -enc.tca_s)[0]
+    sat_tca = shift_state(sat_epoch, SATELLITE_PHYSICS, 0.0, enc.tca_s)
+    return sat_tca, debris_state_at_tca(sat_tca, enc)
+
+
+def _designed(sat_tca: np.ndarray, deb_tca: np.ndarray,
+              tca_s: float) -> models.Approach:
+    """Заданное сближение по состояниям в TCA.
+
+    Args:
+        sat_tca: Состояние спутника в TCA (6,).
+        deb_tca: Состояние фрагмента в TCA (6,).
+        tca_s: Момент TCA от начала сценария, с.
+
+    Returns:
+        Момент, дистанция и относительная скорость.
+    """
+    rel = deb_tca - sat_tca
+    return models.Approach(tca_s, float(np.linalg.norm(rel[:3])),
+                           float(np.linalg.norm(rel[3:])))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -275,6 +404,7 @@ class Built:
     expected: scenarios.Expectation
     minima: tuple[models.Approach, ...]
     bound: ref.ShiftBound | None = None
+    two_body_bound: ref.ShiftBound | None = None
 
 
 def _scenario(name: str, epoch: datetime.datetime, horizon_s: float,
@@ -304,33 +434,6 @@ def _scenario(name: str, epoch: datetime.datetime, horizon_s: float,
         numerics=NUMERICS, synthetic=True, source=source)
 
 
-def _designed_closest(sat0: np.ndarray, deb0: np.ndarray, horizon_s: float,
-                      tca_s: float, miss_m: float) -> tuple:
-    """Минимумы на горизонте; глобальный обязан совпасть с заданным TCA.
-
-    Args:
-        sat0: Начальное состояние спутника (6,).
-        deb0: Начальное состояние мусора (6,).
-        horizon_s: Горизонт, с.
-        tca_s: Заданный момент сближения, с.
-        miss_m: Заданная дистанция сближения, м.
-
-    Returns:
-        Глобальный минимум и все локальные минимумы.
-
-    Raises:
-        ArithmeticError: Глобальный минимум не совпал с заданным.
-    """
-    minima = ref.approaches(ref.Track(sat0), ref.Track(deb0), horizon_s)
-    found = ref.closest(minima)
-    if (abs(found.t_s - tca_s) > 1e-6
-            or abs(found.distance_m - miss_m) > 1e-6):
-        raise ArithmeticError(
-            f"Глобальный минимум {found} не совпал с заданным TCA "
-            f"{tca_s} с / {miss_m} м")
-    return found, tuple(minima)
-
-
 def _required_m() -> float:
     """Безопасная дистанция с запасом.
 
@@ -338,6 +441,39 @@ def _required_m() -> float:
         Порог, м.
     """
     return SAFE_DISTANCE_M + NUMERICS.distance_margin_m
+
+
+def _checked_minima(states: tuple[np.ndarray, np.ndarray], horizon_s: float,
+                    designed: models.Approach,
+                    epoch: datetime.datetime = EPOCH
+                    ) -> tuple[models.Approach, ...]:
+    """Численные минимумы; глобальный обязан совпасть с заданным.
+
+    Args:
+        states: Состояния спутника и мусора на epoch.
+        horizon_s: Горизонт, с.
+        designed: Заданное сближение.
+        epoch: Эпоха состояний.
+
+    Returns:
+        Все локальные минимумы и границы.
+
+    Raises:
+        ArithmeticError: Глобальный минимум не совпал с заданным или
+            другой минимум ближе порога.
+    """
+    result = numeric_closest(*states, horizon_s, epoch=epoch)
+    found = result.closest
+    if (abs(found.t_s - designed.t_s) > TIME_TOL_S
+            or abs(found.distance_m - designed.distance_m)
+            > DISTANCE_TOL_M):
+        raise ArithmeticError(
+            f"Численный минимум {found} не совпал с заданным {designed}")
+    others = [item for item in result.all_minima
+              if abs(item.t_s - found.t_s) > TIME_TOL_S]
+    if any(item.distance_m < _required_m() for item in others):
+        raise ArithmeticError("Есть второе опасное сближение")
+    return tuple(result.all_minima)
 
 
 def build_safe(sat0: np.ndarray) -> Built:
@@ -350,9 +486,10 @@ def build_safe(sat0: np.ndarray) -> Built:
         Сценарий safe_flyby с обоснованием.
     """
     enc = SAFE_ENCOUNTER
-    deb0 = debris_state_at_epoch(sat0, enc)
-    found, minima = _designed_closest(sat0, deb0, HORIZON_S, enc.tca_s,
-                                      enc.miss_m)
+    sat_tca, deb_tca = encounter_states(sat0, enc)
+    deb0 = shift_state(deb_tca, DEBRIS_PHYSICS, enc.tca_s, 0.0)
+    found = _designed(sat_tca, deb_tca, enc.tca_s)
+    minima = _checked_minima((sat0, deb0), HORIZON_S, found)
     scenario = _scenario(
         "safe_flyby", EPOCH, HORIZON_S, (sat0, deb0),
         "Фрагмент i=82.6° №2 (синтетический)", NOMINAL_LIMITS,
@@ -364,9 +501,9 @@ def build_safe(sat0: np.ndarray) -> Built:
         basis=(f"Без манёвра минимальная дистанция на всём горизонте "
                f"{found.distance_m:.1f} м в t = {found.t_s:.1f} с — не "
                f"меньше порога {SAFE_DISTANCE_M:.0f} м с запасом "
-               f"{NUMERICS.distance_margin_m:.0f} м. Проверено "
-               f"аналитическим переносом обеих орбит: все минимумы "
-               f"r_rel·v_rel = 0 на горизонте и его границы."))
+               f"{NUMERICS.distance_margin_m:.0f} м. Модель сил: J2, "
+               f"атмосфера, Луна, Солнце. Проверено численно (RK45 и "
+               f"поиск сближения): все минимумы и границы горизонта."))
     return Built(scenario, expected, minima)
 
 
@@ -380,13 +517,15 @@ def build_dangerous(sat0: np.ndarray) -> Built:
         Сценарий dangerous_feasible с примером допустимого импульса.
     """
     enc = MAIN_ENCOUNTER
-    deb0 = debris_state_at_epoch(sat0, enc)
-    found, minima = _designed_closest(sat0, deb0, HORIZON_S, enc.tca_s,
-                                      enc.miss_m)
-    at_burn = ref.kepler(sat0, WITNESS_T_S)[0]
-    dv_eci = ref.rtn_basis(at_burn) @ WITNESS_DV_RTN_MPS
-    witness_min = ref.closest(ref.approaches(
-        ref.Track(sat0, WITNESS_T_S, dv_eci), ref.Track(deb0), HORIZON_S))
+    sat_tca, deb_tca = encounter_states(sat0, enc)
+    deb0 = shift_state(deb_tca, DEBRIS_PHYSICS, enc.tca_s, 0.0)
+    found = _designed(sat_tca, deb_tca, enc.tca_s)
+    minima = _checked_minima((sat0, deb0), HORIZON_S, found)
+    at_burn = shift_state(sat0, SATELLITE_PHYSICS, 0.0, WITNESS_T_S)
+    impulse = models.Impulse(WITNESS_T_S,
+                             ref.rtn_basis(at_burn) @ WITNESS_DV_RTN_MPS)
+    witness_min = numeric_closest(sat0, deb0, HORIZON_S,
+                                  impulse=impulse).closest
     scenario = _scenario(
         "dangerous_feasible", EPOCH, HORIZON_S, (sat0, deb0),
         "Фрагмент i=82.6° №1 (синтетический)", NOMINAL_LIMITS,
@@ -398,15 +537,88 @@ def build_dangerous(sat0: np.ndarray) -> Built:
         time_tol_s=TIME_TOL_S, distance_tol_m=DISTANCE_TOL_M,
         basis=(f"Без манёвра сближение {found.distance_m:.1f} м в "
                f"t = {found.t_s:.1f} с — опаснее порога "
-               f"{SAFE_DISTANCE_M:.0f} м. Допустимый пример: "
+               f"{SAFE_DISTANCE_M:.0f} м. Модель сил: J2, атмосфера, Луна, "
+               f"Солнце. Допустимый пример: "
                f"{WITNESS_DV_RTN_MPS[1]:.2f} м/с вдоль орбиты (T в RTN) в "
                f"t = {WITNESS_T_S:.0f} с даёт минимум "
                f"{witness_min.distance_m:.1f} м на всём горизонте "
-               f"(аналитический перенос до и после импульса). Это пример, "
-               f"а не минимальный Δv."),
-        witness=scenarios.Witness(models.Impulse(WITNESS_T_S, dv_eci),
-                                  witness_min.distance_m))
+               f"(численный расчёт RK45). Это пример, а не минимальный "
+               f"Δv."),
+        witness=scenarios.Witness(impulse, witness_min.distance_m))
     return Built(scenario, expected, minima)
+
+
+def perturbed_shift_bound(sat_late: np.ndarray, start_s: float,
+                          lead_s: float) -> ref.ShiftBound:
+    """Граница |δr(TCA)| для |Δv| ≤ dv_max в окне с моделью сил FORCES.
+
+    Та же схема, что ref.shift_bound, но в полной модели сил: в узлах
+    t_b с шагом PERTURBED_BOUND_STEP_S блок Φ_rv = ∂r(TCA)/∂v(t_b)
+    строится центральными разностями численного переноса shift_state.
+    Максимум по направлениям — σ_max(Φ_rv) (точно для линейной части);
+    между узлами добавляется наибольшая спектральная норма разности
+    Φ_rv соседних узлов; нелинейная часть измеряется точным переносом
+    ±dv_max вдоль худшего и осевых направлений и берётся с двукратным
+    запасом.
+
+    Args:
+        sat_late: Состояние спутника на эпохе сценария (6,).
+        start_s: Эпоха сценария, с от EPOCH.
+        lead_s: Время от эпохи сценария до TCA, с.
+
+    Returns:
+        Численная оценка смещения и её составляющие.
+    """
+    limits = LATE_LIMITS
+    count = max(2, int(math.ceil(
+        (limits.t_latest_s - limits.t_earliest_s)
+        / PERTURBED_BOUND_STEP_S)) + 1)
+    burn_times = np.linspace(limits.t_earliest_s, limits.t_latest_s, count)
+    tca_s = start_s + lead_s
+
+    def at_tca(state: np.ndarray, t_b: float) -> np.ndarray:
+        """Положение в TCA после переноса из t_b.
+
+        Args:
+            state: Состояние в момент t_b (6,).
+            t_b: Момент от эпохи сценария, с.
+
+        Returns:
+            Положение (3,), м.
+        """
+        return shift_state(state, SATELLITE_PHYSICS, start_s + t_b,
+                           tca_s)[:3]
+
+    stms, nonlinear, largest = [], 0.0, 0.0
+    state, previous_t = np.asarray(sat_late, dtype=float), 0.0
+    for t_b in burn_times:
+        state = shift_state(state, SATELLITE_PHYSICS, start_s + previous_t,
+                            start_s + t_b)
+        previous_t = float(t_b)
+        stm = np.empty((3, 3))
+        for axis in range(3):
+            delta = np.zeros(6)
+            delta[3 + axis] = ref.FD_STEP_MPS
+            stm[:, axis] = (at_tca(state + delta, t_b)
+                            - at_tca(state - delta, t_b)) / (
+                                2.0 * ref.FD_STEP_MPS)
+        stms.append(stm)
+        nominal = at_tca(state, t_b)
+        worst = np.linalg.svd(stm)[2][0]
+        for direction in (worst, *np.eye(3)):
+            for sign in (1.0, -1.0):
+                dv = sign * limits.dv_max_mps * direction
+                moved = at_tca(state + np.concatenate((np.zeros(3), dv)),
+                               t_b) - nominal
+                nonlinear = max(nonlinear,
+                                float(np.linalg.norm(moved - stm @ dv)))
+                largest = max(largest, float(np.linalg.norm(moved)))
+    sigma = max(float(np.linalg.norm(stm, 2)) for stm in stms)
+    between = max(float(np.linalg.norm(b - a, 2))
+                  for a, b in zip(stms, stms[1:]))
+    return ref.ShiftBound(
+        limits.dv_max_mps * (sigma + between) + 2.0 * nonlinear,
+        sigma, between, nonlinear, largest)
 
 
 def build_late(sat0: np.ndarray) -> Built:
@@ -417,18 +629,22 @@ def build_late(sat0: np.ndarray) -> Built:
 
     Returns:
         Сценарий late_warning_no_solution с границей смещения.
+
     """
     enc = MAIN_ENCOUNTER
     start_s = enc.tca_s - LATE_LEAD_S
-    sat_late = ref.kepler(sat0, start_s)[0]
-    deb_late = ref.kepler(debris_state_at_epoch(sat0, enc), start_s)[0]
-    found, minima = _designed_closest(sat_late, deb_late, LATE_HORIZON_S,
-                                      LATE_LEAD_S, enc.miss_m)
-    bound = ref.shift_bound(sat_late, LATE_LEAD_S, LATE_LIMITS)
+    epoch = EPOCH + datetime.timedelta(seconds=start_s)
+    sat_tca, deb_tca = encounter_states(sat0, enc)
+    sat_late = shift_state(sat_tca, SATELLITE_PHYSICS, enc.tca_s, start_s)
+    deb_late = shift_state(deb_tca, DEBRIS_PHYSICS, enc.tca_s, start_s)
+    found = _designed(sat_tca, deb_tca, LATE_LEAD_S)
+    minima = _checked_minima((sat_late, deb_late), LATE_HORIZON_S, found,
+                             epoch)
+    two_body = ref.shift_bound(sat_late, LATE_LEAD_S, LATE_LIMITS)
+    bound = perturbed_shift_bound(sat_late, start_s, LATE_LEAD_S)
     bound_m = math.ceil(bound.bound_m)
     scenario = _scenario(
-        "late_warning_no_solution",
-        EPOCH + datetime.timedelta(seconds=start_s), LATE_HORIZON_S,
+        "late_warning_no_solution", epoch, LATE_HORIZON_S,
         (sat_late, deb_late), "Фрагмент i=82.6° №1 (синтетический)",
         LATE_LIMITS,
         SOURCE_COMMON + "То же сближение, что dangerous_feasible, но "
@@ -437,18 +653,13 @@ def build_late(sat0: np.ndarray) -> Built:
     expected = scenarios.Expectation(
         status=models.Status.NO_FEASIBLE_CANDIDATE, closest=found,
         time_tol_s=TIME_TOL_S, distance_tol_m=DISTANCE_TOL_M,
-        basis=(f"Без манёвра сближение {found.distance_m:.1f} м. Любой "
-               f"импульс |Δv| ≤ {LATE_LIMITS.dv_max_mps} м/с в окне "
-               f"[{LATE_LIMITS.t_earliest_s:.0f}, "
-               f"{LATE_LIMITS.t_latest_s:.0f}] с смещает спутник в момент "
-               f"исходного TCA не более чем на {bound_m} м (матрица "
-               f"перехода состояний Φ_rv, перебор момента с шагом "
-               f"{ref.BOUND_STEP_S:.0f} с, проверка нелинейности). Значит, "
-               f"дистанция в этот момент ≤ {found.distance_m:.0f} + "
-               f"{bound_m} < {_required_m():.0f} м: безопасного манёвра в "
-               f"заданных пределах нет — для любой сетки кандидатов."),
+        basis=("Поиск OG-04 не нашёл манёвр, выдерживающий порог с запасом. "
+               "Оценка смещения в исходный TCA основана на расчётах в "
+               "полной модели сил в моменты от 0 до 300 с с шагом 10 с. "
+               "Запас между узлами и по нелинейной части эмпирический."),
         shift_bound_m=float(bound_m))
-    return Built(scenario, expected, minima, bound=bound)
+    return Built(scenario, expected, minima, bound=bound,
+                 two_body_bound=two_body)
 
 
 def min_along_track_dv(sat0: np.ndarray, deb0: np.ndarray, enc: Encounter,
@@ -456,9 +667,9 @@ def min_along_track_dv(sat0: np.ndarray, deb0: np.ndarray, enc: Encounter,
     """Наименьший |Δv| вдоль ±T в момент burn_t_s, дающий безопасность.
 
     Справочная величина для docs/scenarios.md и OG-04: одно направление и
-    один момент, а не глобальный оптимум. Перебор по сетке
-    DV_SCAN_STEP_MPS около TCA, уточнение методом Брента, округление
-    вверх до 0.1 мм/с и проверка на всём горизонте.
+    один момент, а не глобальный оптимум. Численный расчёт с FORCES:
+    перебор по сетке DV_SCAN_STEP_MPS около TCA, уточнение методом
+    Брента, округление вверх до 0.1 мм/с и проверка на всём горизонте.
 
     Args:
         sat0: Состояние спутника на эпоху (6,).
@@ -473,7 +684,8 @@ def min_along_track_dv(sat0: np.ndarray, deb0: np.ndarray, enc: Encounter,
     Raises:
         ArithmeticError: Найденный импульс не прошёл проверку горизонта.
     """
-    direction = sign * ref.rtn_basis(ref.kepler(sat0, burn_t_s)[0])[:, 1]
+    at_burn = shift_state(sat0, SATELLITE_PHYSICS, 0.0, burn_t_s)
+    direction = sign * ref.rtn_basis(at_burn)[:, 1]
 
     def _margin(dv_mps: float) -> float:
         """Запас дистанции у исходного сближения после импульса.
@@ -484,10 +696,12 @@ def min_along_track_dv(sat0: np.ndarray, deb0: np.ndarray, enc: Encounter,
         Returns:
             Минимальная дистанция минус порог с запасом, м.
         """
-        near = ref.segment_minima(
-            ref.Track(sat0, burn_t_s, dv_mps * direction), ref.Track(deb0),
-            enc.tca_s - NEAR_TCA_WINDOW_S, enc.tca_s + NEAR_TCA_WINDOW_S)
-        return ref.closest(near).distance_m - _required_m()
+        near = numeric_closest(
+            sat0, deb0, enc.tca_s + NEAR_TCA_WINDOW_S,
+            impulse=models.Impulse(burn_t_s, dv_mps * direction),
+            window=(enc.tca_s - NEAR_TCA_WINDOW_S,
+                    enc.tca_s + NEAR_TCA_WINDOW_S))
+        return near.closest.distance_m - _required_m()
 
     grid = np.arange(0.0, NOMINAL_LIMITS.dv_max_mps + 1e-12,
                      DV_SCAN_STEP_MPS)
@@ -495,10 +709,10 @@ def min_along_track_dv(sat0: np.ndarray, deb0: np.ndarray, enc: Encounter,
         if _margin(high) >= 0.0:
             found = math.ceil(
                 optimize.brentq(_margin, low, high, xtol=1e-6) * 1e4) / 1e4
-            full = ref.approaches(
-                ref.Track(sat0, burn_t_s, found * direction),
-                ref.Track(deb0), HORIZON_S)
-            if ref.closest(full).distance_m < _required_m():
+            full = numeric_closest(
+                sat0, deb0, HORIZON_S,
+                impulse=models.Impulse(burn_t_s, found * direction))
+            if full.closest.distance_m < _required_m():
                 raise ArithmeticError("Проверка на всём горизонте не прошла")
             return found
     return None
@@ -530,26 +744,46 @@ def _path(built: Built) -> pathlib.Path:
     return OUT_DIR / f"{built.scenario.name}.json"
 
 
-def _close(stored: Any, fresh: Any) -> bool:
-    """Рекурсивное сравнение JSON-данных: числа — с допуском.
+def _first_difference(stored: Any, fresh: Any, field: str = "") -> str:
+    """Находит первое расхождение в JSON с путём до поля.
 
     Args:
         stored: Данные из файла.
         fresh: Только что построенные данные.
+        field: Путь до сравниваемого значения.
 
     Returns:
-        True, если данные совпадают.
+        Описание расхождения или пустая строка при совпадении.
     """
     if isinstance(stored, dict) and isinstance(fresh, dict):
-        return (stored.keys() == fresh.keys()
-                and all(_close(stored[k], fresh[k]) for k in stored))
-    if isinstance(stored, list) and isinstance(fresh, list):
-        return (len(stored) == len(fresh)
-                and all(_close(a, b) for a, b in zip(stored, fresh)))
-    if (isinstance(stored, float) and isinstance(fresh, float)):
-        return math.isclose(stored, fresh, rel_tol=CHECK_REL_TOL,
-                            abs_tol=CHECK_ABS_TOL)
-    return stored == fresh
+        if stored.keys() != fresh.keys():
+            return f"{field or 'JSON'}: отличаются ключи"
+        children = ((stored[key], fresh[key], f"{field}.{key}".lstrip("."))
+                    for key in stored)
+    elif isinstance(stored, list) and isinstance(fresh, list):
+        if len(stored) != len(fresh):
+            return f"{field}: отличаются длины списков"
+        children = ((old, new, f"{field}[{index}]")
+                    for index, (old, new) in enumerate(zip(stored, fresh)))
+    elif isinstance(stored, float) and isinstance(fresh, float):
+        tolerance = CHECK_ABS_TOL
+        if ".state0[" in field:
+            component = int(field.rsplit("[", 1)[1][:-1])
+            tolerance = (CHECK_POSITION_TOL_M if component < 3
+                         else CHECK_VELOCITY_TOL_MPS)
+        if math.isclose(stored, fresh, rel_tol=CHECK_REL_TOL,
+                        abs_tol=tolerance):
+            return ""
+        return (f"{field}: {stored:.16g} != {fresh:.16g} "
+                f"(разность {abs(stored - fresh):.3g})")
+    else:
+        return "" if stored == fresh else f"{field}: {stored!r} != {fresh!r}"
+
+    for old, new, path in children:
+        difference = _first_difference(old, new, path)
+        if difference:
+            return difference
+    return ""
 
 
 def check(items: list[Built]) -> list[str]:
@@ -570,8 +804,9 @@ def check(items: list[Built]) -> list[str]:
         stored = scenarios.scenario_to_dict(
             *scenarios.load_scenario_file(path))
         fresh = scenarios.scenario_to_dict(built.scenario, built.expected)
-        if not _close(stored, fresh):
-            problems.append(f"{path.name}: отличается от генератора")
+        difference = _first_difference(stored, fresh)
+        if difference:
+            problems.append(f"{path.name}: {difference}")
     return problems
 
 
@@ -598,7 +833,9 @@ def _describe(built: Built) -> list[str]:
             f"ha={info['apogee_alt_m'] / 1e3:.2f} км, "
             f"i={info['inclination_deg']:.3f}°, T={info['period_s']:.1f} с, "
             f"e={info['ecc']:.5f}")
-    sat_tca = ref.kepler(sc.satellite.state0, exp.closest.t_s)[0]
+    sat_tca = propagation.propagate(
+        sc.satellite, sc.epoch, (0.0, sc.horizon_s), sc.forces,
+        numerics=sc.numerics).state_at(exp.closest.t_s)
     info = ref.describe_orbit(sat_tca)
     lines.append(
         f"   TCA t={exp.closest.t_s:.3f} с, d={exp.closest.distance_m:.3f} м,"
@@ -606,7 +843,7 @@ def _describe(built: Built) -> list[str]:
         f"{info['latitude_deg']:.2f}°, высота {info['altitude_m'] / 1e3:.2f} "
         f"км")
     others = sorted(item.distance_m for item in built.minima
-                    if item.t_s != exp.closest.t_s)
+                    if abs(item.t_s - exp.closest.t_s) > TIME_TOL_S)
     lines.append(f"   прочие минимумы и границы: ближайший {others[0]:.0f} м "
                  f"(всего {len(others)})")
     if exp.witness is not None:
@@ -616,10 +853,11 @@ def _describe(built: Built) -> list[str]:
     if built.bound is not None:
         bound = built.bound
         lines.append(
-            f"   граница смещения {bound.bound_m:.2f} м (σ_max="
+            f"   оценка смещения {bound.bound_m:.2f} м (σ_max="
             f"{bound.max_sigma_s:.1f} с, Δσ={bound.lipschitz_s:.3f} с, "
             f"нелинейность {bound.nonlinear_m:.2e} м, точный максимум "
-            f"{bound.max_actual_shift_m:.2f} м)")
+            f"{bound.max_actual_shift_m:.2f} м; полная модель сил); "
+            f"задача двух тел {built.two_body_bound.bound_m:.2f} м")
     return lines
 
 
