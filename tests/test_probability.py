@@ -7,7 +7,7 @@ import pathlib
 
 import numpy as np
 import pytest
-from scipy import stats
+from scipy import integrate, stats
 
 from orbitguard import catalog, models, probability
 from orbitguard.conjunction import find_closest_approach
@@ -111,16 +111,69 @@ def test_epoch_errors_grow_along_track(pair):
     assert np.median(spread.miss_m) > np.median(near.miss_m)
 
 
-def test_hit_probability_small_circle():
-    """Малый круг в центре: πR² · плотность ≈ 1 − exp(−R² / 2σ²)."""
-    sigma, radius = 100.0, 5.0
-    chance = probability.hit_probability(
-        np.zeros((1, 2)), np.eye(2) * sigma**2, radius)[0]
-    exact = -math.expm1(-radius**2 / (2 * sigma**2))
-    assert chance == pytest.approx(exact, rel=1e-3)
-    far = probability.hit_probability(np.array([[3 * sigma, 0.0]]),
-                                      np.eye(2) * sigma**2, radius)[0]
-    assert far == pytest.approx(chance * math.exp(-4.5))
+@pytest.mark.parametrize("radius, sigma_x, sigma_y, miss", [
+    (20.0, 300.0, 300.0, (1200.0, 0.0)),
+    (50.0, 100.0, 100.0, (0.0, 0.0)),
+    (50.0, 100.0, 100.0, (300.0, 0.0)),
+    (20.0, 10.0, 10.0, (30.0, 0.0)),
+    (50.0, 300.0, 40.0, (120.0, 70.0)),
+])
+def test_hit_probability_matches_exact_integral(radius, sigma_x, sigma_y,
+                                                miss):
+    """Квадратура совпадает с двойным интегралом и при R ~ σ.
+
+    Args:
+        radius (float): Радиус круга, м.
+        sigma_x (float): σ по первой оси, м.
+        sigma_y (float): σ по второй оси, м.
+        miss (tuple): Средний промах, м.
+    """
+    angle = 0.4
+    turn = np.array([[math.cos(angle), -math.sin(angle)],
+                     [math.sin(angle), math.cos(angle)]])
+    covariance = turn @ np.diag([sigma_x**2, sigma_y**2]) @ turn.T
+    center = turn @ np.asarray(miss)
+    exact, _ = integrate.dblquad(
+        lambda y, x: stats.norm.pdf(x, miss[0], sigma_x)
+        * stats.norm.pdf(y, miss[1], sigma_y),
+        -radius, radius, lambda x: -math.sqrt(radius**2 - x**2),
+        lambda x: math.sqrt(radius**2 - x**2), epsabs=1e-14)
+    chance = probability.hit_probability(center[None], covariance, radius)[0]
+    assert chance == pytest.approx(exact, rel=1e-4)
+
+
+def test_verdict_uses_estimate_error(pair):
+    """Решение по порогу не зависит от зерна у границы.
+
+    Args:
+        pair (probability.Pair): Номинальная пара.
+    """
+    base = probability.Uncertainty(samples=50_000)
+    risk = probability.monte_carlo([pair], base, 1000.0)
+    sigmas = probability.PC_SIGMAS
+    assert probability.verdict(risk, risk.pc * 2) == "pass"
+    assert probability.verdict(risk, risk.pc / 2) == "fail"
+    assert probability.verdict(risk, risk.pc + risk.pc_sigma) == "unclear"
+    limit = risk.pc + sigmas * risk.pc_sigma * 0.5
+    verdicts = {probability.verdict(probability.monte_carlo(
+        [pair], dataclasses.replace(base, seed=seed), 1000.0), limit)
+        for seed in range(4)}
+    assert verdicts <= {"unclear", "fail"}
+    assert "pass" not in verdicts
+
+
+def test_object_stream_does_not_depend_on_other_pairs(pair):
+    """Шум объекта зависит от его ключа, а не от набора пар.
+
+    Args:
+        pair (probability.Pair): Номинальная пара.
+    """
+    unc = probability.Uncertainty(samples=250_000, hard_body_m=100.0)
+    other = dataclasses.replace(pair, key=7, name="Другой")
+    alone = probability.monte_carlo([pair], unc, 1000.0)
+    together = probability.monte_carlo([other, pair], unc, 1000.0)
+    assert together.pairs[1].pc == alone.pairs[0].pc
+    assert together.pairs[1].hits == alone.pairs[0].hits
 
 
 def test_uncertainty_validation():
@@ -135,6 +188,8 @@ def test_uncertainty_validation():
         probability.Uncertainty(hard_body_m=0.0)
     with pytest.raises(ValueError):
         probability.Uncertainty(samples=0)
+    with pytest.raises(ValueError):
+        probability.Uncertainty(samples=1.5e5)
 
 
 def test_assess_before_and_after_maneuver(base):

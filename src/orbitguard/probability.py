@@ -10,10 +10,11 @@
 Pc около порога 1e-4 прямым подсчётом попаданий требует миллионов
 испытаний. Поэтому Pc оценивается условным Монте-Карло (Rao–Blackwell):
 разыгрывается ошибка спутника, а по ошибке положения объекта вероятность
-попадания в круг радиуса R в плоскости сближения берётся аналитически,
-πR² · плотность гауссова распределения в центре круга (R ≪ σ). Оценка
+попадания в круг радиуса R в плоскости сближения берётся точно
+(квадратура Гаусса–Лежандра по кругу, векторно по испытаниям). Оценка
 несмещённая, а её разброс на порядки меньше, чем у подсчёта попаданий;
-прямой подсчёт тоже возвращается для сверки.
+прямой подсчёт тоже возвращается для сверки. Решение по порогу Pc
+принимается с запасом PC_SIGMAS стандартных ошибок оценки.
 
 Оптимизация:
 
@@ -41,6 +42,7 @@ from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
+from scipy.stats import norm
 
 from . import catalog as fleet
 from . import models
@@ -49,6 +51,13 @@ from .propagation import propagate
 
 # Порог NASA CARA для манёвра уклонения.
 CARA_PC_LIMIT = 1e-4
+# Запас решения по порогу в стандартных ошибках оценки Pc.
+PC_SIGMAS = 3.0
+# Узлы квадратуры Гаусса–Лежандра для вероятности круга: меньше узлов,
+# когда круг мал относительно σ (ошибка ~1e-7 при R = 0.2σ).
+GAUSS_NODES = 32
+GAUSS_NODES_SMALL = 8
+SMALL_CIRCLE = 0.25
 SAMPLE_CHUNK = 100_000
 HISTOGRAM_SAMPLES = 20_000
 MAX_PAIRS = 10
@@ -70,8 +79,7 @@ class Uncertainty:  # pylint: disable=too-many-instance-attributes
         velocity_mps: 1σ скорости по каждой оси для обоих объектов, м/с.
         at_epoch: False — σ задана на момент сближения (TCA); True — на
             t = 0, ошибка переносится до TCA задачей двух тел.
-        hard_body_m: Суммарный радиус двух объектов, м; должен быть
-            много меньше σ.
+        hard_body_m: Суммарный радиус двух объектов, м.
         samples: Число испытаний.
         seed: Зерно генератора; одно и то же до и после манёвра.
     """
@@ -97,8 +105,9 @@ class Uncertainty:  # pylint: disable=too-many-instance-attributes
         models.finite(self.hard_body_m, "hard_body_m")
         if self.hard_body_m == 0:
             raise ValueError("hard_body_m должен быть положительным")
-        if self.samples < 1:
-            raise ValueError("samples должен быть не меньше 1")
+        if (not isinstance(self.samples, int) or isinstance(self.samples, bool)
+                or self.samples < 1):
+            raise ValueError("samples: нужно целое число не меньше 1")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -154,8 +163,9 @@ class RiskReport:
         pc_limit: Порог допустимой Pc.
         before: Риск без манёвра.
         after: Риск после выбранного манёвра или None.
-        alternative: Самый дешёвый проверенный безопасный кандидат с
-            Pc < pc_limit, если выбранный манёвр порог не проходит.
+        alternative: Самый дешёвый проверенный безопасный кандидат, у
+            которого Pc ниже pc_limit с запасом PC_SIGMAS ошибок, если
+            выбранный манёвр так порог не проходит.
         alternative_risk: Его риск.
         tried: Сколько кандидатов проверено правилом Pc.
     """
@@ -171,13 +181,18 @@ class RiskReport:
 
 @dataclasses.dataclass(frozen=True)
 class Pair:
-    """Номинальная пара для испытаний."""
+    """Номинальная пара для испытаний.
+
+    key — номер потока случайных чисел объекта (индекс в каталоге): шум
+    объекта не зависит от того, какие ещё пары считаются.
+    """
 
     name: str
     satellite: models.Trajectory
     impulses: tuple[models.Impulse, ...]
     body: models.Trajectory
     nominal: models.Approach
+    key: int = 0
 
 
 def rtn_basis(state: np.ndarray) -> np.ndarray:
@@ -338,7 +353,9 @@ def hit_probability(miss: np.ndarray, covariance: np.ndarray,
                     radius_m: float) -> np.ndarray:
     """Вероятность попасть в круг радиуса R при гауссовом промахе.
 
-    Приближение малого круга: πR² · плотность в центре круга.
+    Точный интеграл по кругу: в главных осях ковариации (σx ≥ σy)
+    P = ∫ φ((x − mx)/σx)/σx · [Φ((h − my)/σy) − Φ((−h − my)/σy)] dx,
+    h = √(R² − x²); x = R sin θ, квадратура Гаусса–Лежандра по θ.
 
     Args:
         miss: (n, 2) средний промах в плоскости сближения, м.
@@ -348,10 +365,41 @@ def hit_probability(miss: np.ndarray, covariance: np.ndarray,
     Returns:
         (n,) вероятности.
     """
-    inverse = np.linalg.inv(covariance)
-    power = np.einsum("ni,ij,nj->n", miss, inverse, miss)
-    scale = radius_m**2 / (2 * math.sqrt(np.linalg.det(covariance)))
-    return np.minimum(1.0, scale * np.exp(-power / 2))
+    values, vectors = np.linalg.eigh(covariance)
+    narrow, wide = np.sqrt(values)
+    centered = miss @ vectors
+    nodes, weights = np.polynomial.legendre.leggauss(
+        GAUSS_NODES_SMALL if radius_m <= SMALL_CIRCLE * narrow
+        else GAUSS_NODES)
+    angle = nodes * math.pi / 2
+    across = radius_m * np.sin(angle)
+    half = radius_m * np.cos(angle)
+    step = weights * math.pi / 2 * half
+    density = np.exp(-0.5 * ((across - centered[:, 1:]) / wide)**2) / (
+        wide * math.sqrt(2 * math.pi))
+    low = centered[:, :1]
+    band = norm.cdf((half - low) / narrow) - norm.cdf((-half - low) / narrow)
+    return np.clip((density * band) @ step, 0.0, 1.0)
+
+
+def verdict(risk: Risk, pc_limit: float) -> str:
+    """Решение по порогу Pc с учётом статистической ошибки.
+
+    Args:
+        risk: Оценённый риск.
+        pc_limit: Допустимая Pc.
+
+    Returns:
+        "pass" — ниже порога с запасом PC_SIGMAS ошибок, "fail" — выше
+        с тем же запасом, "unclear" — неразличимо при этом числе
+        испытаний.
+    """
+    margin = PC_SIGMAS * risk.pc_sigma
+    if risk.pc + margin < pc_limit:
+        return "pass"
+    if risk.pc - margin > pc_limit:
+        return "fail"
+    return "unclear"
 
 
 def monte_carlo(pairs: Sequence[Pair], unc: Uncertainty,
@@ -359,8 +407,9 @@ def monte_carlo(pairs: Sequence[Pair], unc: Uncertainty,
     """Испытания Монте-Карло по всем парам одной траектории спутника.
 
     Шум спутника общий для всех пар испытания: это одна и та же ошибка
-    его орбиты. Зерно одно для любых траекторий, поэтому сравнение до и
-    после манёвра идёт на одинаковых случайных числах.
+    его орбиты. У спутника и у каждого объекта (по Pair.key) свой поток
+    случайных чисел от общего зерна, поэтому сравнение до и после
+    манёвра идёт на одинаковых числах при любом наборе пар.
 
     Args:
         pairs: Номинальные пары.
@@ -370,7 +419,8 @@ def monte_carlo(pairs: Sequence[Pair], unc: Uncertainty,
     Returns:
         Суммарный и попарный риск.
     """
-    rng = np.random.default_rng(unc.seed)
+    sat_rng = np.random.default_rng([unc.seed, 0])
+    obj_rngs = [np.random.default_rng([unc.seed, 1, p.key]) for p in pairs]
     size = len(pairs)
     hits = np.zeros(size, dtype=np.int64)
     close = np.zeros(size, dtype=np.int64)
@@ -385,11 +435,11 @@ def monte_carlo(pairs: Sequence[Pair], unc: Uncertainty,
                  for p, plane in zip(pairs, planes)]
     for start in range(0, unc.samples, SAMPLE_CHUNK):
         count = min(SAMPLE_CHUNK, unc.samples - start)
-        sat_noise = rng.standard_normal((count, 6))
+        sat_noise = sat_rng.standard_normal((count, 6))
         worst = np.full(count, np.inf)
         survive = np.ones(count)
         for k, pair in enumerate(pairs):
-            obj_noise = rng.standard_normal((count, 6))
+            obj_noise = obj_rngs[k].standard_normal((count, 6))
             shifted = nominal[k] + _deviations(
                 pair, sat_noise, unc.satellite_rtn_m, unc, satellite=True)
             chance = hit_probability(shifted[:, :3] @ planes[k].T,
@@ -463,9 +513,9 @@ def assess(catalog: fleet.Catalog, result: fleet.FleetResult,
            max_pairs: int = MAX_PAIRS) -> RiskReport:
     """Pc без манёвра и после манёвра для результата select_maneuver.
 
-    Если выбранный манёвр не проходит порог Pc, проверяются другие
-    допустимые кандидаты журнала в порядке Δv (не более
-    MAX_ALTERNATIVES) до первого с Pc < pc_limit.
+    Если выбранный манёвр не проходит порог Pc с запасом PC_SIGMAS
+    ошибок, проверяются другие допустимые кандидаты журнала в порядке Δv
+    (не более MAX_ALTERNATIVES) до первого, который проходит.
 
     Args:
         catalog: Каталог, по которому получен result.
@@ -520,7 +570,7 @@ def assess(catalog: fleet.Catalog, result: fleet.FleetResult,
             Пары для испытаний.
         """
         return [Pair(row.name, satellite, impulses, bodies[row.index],
-                      approaches[row.index])
+                      approaches[row.index], row.index)
                 for row in rows if row.index in approaches]
 
     def risk_of(impulse: models.Impulse) -> Risk:
@@ -546,7 +596,7 @@ def assess(catalog: fleet.Catalog, result: fleet.FleetResult,
     if result.best is None:
         return RiskReport(uncertainty, pc_limit, before, None)
     after = risk_of(result.best)
-    if after.pc < pc_limit:
+    if verdict(after, pc_limit) == "pass":
         return RiskReport(uncertainty, pc_limit, before, after)
     others = sorted(
         (c for c in result.checks
@@ -556,7 +606,7 @@ def assess(catalog: fleet.Catalog, result: fleet.FleetResult,
     for check in others[:MAX_ALTERNATIVES]:
         tried += 1
         risk = risk_of(check.impulse)
-        if risk.pc < pc_limit:
+        if verdict(risk, pc_limit) == "pass":
             return RiskReport(uncertainty, pc_limit, before, after,
                               check.impulse, risk, tried)
     return RiskReport(uncertainty, pc_limit, before, after, tried=tried)

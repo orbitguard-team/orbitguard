@@ -214,13 +214,18 @@ RISK_INTRO = """
 0,3 км через 1 ч и 1–12 км через сутки. Поэтому разыгрываем много
 случайных вариантов ошибок обоих объектов (метод Монте-Карло) и считаем:
 
-* **Pc** — долю вариантов, где объекты сходятся ближе суммы их размеров
-  (столкновение);
+* **Pc** — вероятность, что объекты сойдутся ближе суммы их размеров
+  (столкновение), оценка Монте-Карло;
 * **риск нарушения порога** — долю вариантов ближе порога безопасности.
 
 Ориентир NASA CARA: манёвр нужен, если Pc ≥ 1·10⁻⁴. Если выбранный манёвр
 этот порог не проходит, ищем самый дешёвый из безопасных вариантов, у
-которого Pc ниже.
+которого Pc ниже. Решение принимается с запасом в три стандартные ошибки
+оценки; если Pc ближе к порогу, пишем, что при этом числе испытаний
+различить нельзя.
+
+Ошибка σ — заданное допущение, а не данные о реальных объектах: каталог
+синтетический, поэтому Pc здесь — иллюстрация метода, а не прогноз.
 """
 
 
@@ -278,6 +283,25 @@ def _histogram(report: risk.RiskReport, threshold_m: float) -> go.Figure:
     return figure
 
 
+def _alternative(report: risk.RiskReport) -> None:
+    """Вывод по правилу Pc, если выбранный манёвр его не прошёл.
+
+    Args:
+        report: Результат risk.assess.
+    """
+    limit = report.pc_limit
+    if report.alternative is not None:
+        alt, alt_risk = report.alternative, report.alternative_risk
+        st.warning(
+            f"Выбранный манёвр не проходит Pc < {limit:g} с запасом. По "
+            f"правилу Pc подходит Δv = {alt.dv_mps:.3f} м/с, "
+            f"{_when(alt.t_s)}: Pc = {_pc(alt_risk.pc)} ± "
+            f"{alt_risk.pc_sigma:.1e}.")
+    else:
+        st.warning(f"Ни один из {report.tried} проверенных безопасных "
+                   f"вариантов не даёт Pc < {limit:g} с запасом.")
+
+
 def _risk_section(cat: fleet.Catalog, result: fleet.FleetResult) -> None:
     """Оценка Pc методом Монте-Карло для угроз и выбранного манёвра.
 
@@ -318,24 +342,21 @@ def _risk_section(cat: fleet.Catalog, result: fleet.FleetResult) -> None:
     _risk_metric(cols[0], "Pc без манёвра", report.before)
     if report.after is not None:
         _risk_metric(cols[1], "Pc после манёвра", report.after)
-        if report.after.pc < limit:
+        decision = risk.verdict(report.after, limit)
+        if decision == "pass":
             st.success(f"Выбранный манёвр проходит критерий Pc < {limit:g}.")
-        elif report.alternative is not None:
-            alt, alt_risk = report.alternative, report.alternative_risk
-            alt_pc = _pc(alt_risk.pc)
-            st.warning(
-                f"Выбранный манёвр не проходит Pc < {limit:g}. По правилу Pc"
-                f" подходит Δv = {alt.dv_mps:.3f} м/с, {_when(alt.t_s)}: "
-                f"Pc = {alt_pc}.")
         else:
-            st.warning(f"Ни один из {report.tried} проверенных безопасных "
-                       f"вариантов не даёт Pc < {limit:g}.")
+            if decision == "unclear":
+                st.info(f"Pc после манёвра неразличима с порогом {limit:g} "
+                        f"при {_num(report.after.samples)} испытаниях: "
+                        "увеличьте число испытаний.")
+            _alternative(report)
     st.plotly_chart(_histogram(report, threshold), use_container_width=True)
     st.caption(
         f"{_num(report.before.samples)} испытаний, ошибка {_num(sigma)} м "
         "по каждой оси у обоих объектов. Учтены объекты из таблицы выше. "
         "Pc — условный Монте-Карло: ошибка спутника разыгрывается, по "
-        "ошибке объекта вероятность попадания берётся аналитически. Прямой "
+        "ошибке объекта вероятность попадания считается точно. Прямой "
         f"подсчёт попаданий: {report.before.hits} без манёвра.")
     st.download_button(
         "Скачать JSON с оценкой Pc",
