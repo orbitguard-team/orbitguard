@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 from scipy import integrate, stats
 
-from orbitguard import catalog, models, probability
+from orbitguard import catalog, models, probability, scenarios
 from orbitguard.conjunction import find_closest_approach
 from orbitguard.propagation import propagate
 
@@ -193,13 +193,30 @@ def test_uncertainty_validation():
     assert probability.Uncertainty(samples=np.int64(1000)).samples == 1000
 
 
-def test_assess_before_and_after_maneuver(base):
-    """Манёвр-образец снижает Pc ниже порога CARA."""
-    cat = catalog.Catalog("test", base, np.arange(1),
-                          np.zeros(1, dtype=np.int8),
-                          np.array([base.debris.state0]))
-    witness = models.Impulse(0.0, [0.03776693780730664, -0.09115491238193761,
-                                   0.0162616222222848])
+@pytest.fixture(name="single_fragment_catalog")
+def fixture_single_fragment_catalog(base: models.Scenario) -> catalog.Catalog:
+    """Каталог с параметрами фрагмента из базового сценария.
+
+    Args:
+        base: Сценарий dangerous_feasible.
+
+    Returns:
+        Каталог с одним фрагментом.
+    """
+    debris = base.debris
+    return catalog.Catalog(
+        "test", base, np.arange(1), np.zeros(1, dtype=np.int8),
+        np.array([debris.state0]),
+        params=np.array([[debris.mass_kg, debris.area_m2, debris.cd]]),
+    )
+
+
+def test_assess_before_and_after_maneuver(single_fragment_catalog):
+    """Манёвр-образец снижает риск столкновения и нарушения порога."""
+    cat = single_fragment_catalog
+    _, expected = scenarios.load_scenario_file(SCENARIO)
+    assert expected is not None and expected.witness is not None
+    witness = expected.witness.impulse
     result = catalog.select_maneuver(cat, candidates=[witness])
     assert result.status is models.Status.FEASIBLE
     report = probability.assess(
@@ -215,12 +232,10 @@ def test_assess_before_and_after_maneuver(base):
     assert '"pc_limit"' in payload
 
 
-def test_assess_without_maneuver_reports_before_only(base):
+def test_assess_without_maneuver_reports_before_only(single_fragment_catalog):
     """Без манёвра есть только риск до манёвра."""
-    cat = catalog.Catalog("test", base, np.arange(1),
-                          np.zeros(1, dtype=np.int8),
-                          np.array([base.debris.state0]))
-    late = models.Impulse(base.limits.t_latest_s + 60.0, [0.0, 0.1, 0.0])
+    cat = single_fragment_catalog
+    late = models.Impulse(cat.base.limits.t_latest_s + 60.0, [0.0, 0.1, 0.0])
     result = catalog.select_maneuver(cat, candidates=[late])
     report = probability.assess(
         cat, result, probability.Uncertainty(samples=10_000))
