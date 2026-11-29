@@ -122,7 +122,8 @@ def show_clusters() -> None:
                        layout="wide")
     st.title("Скопления обломков Iridium 33")
     st.caption(
-        f"[Архивный снимок CelesTrak GP]({SOURCE}), получен 29 ноября 2026. "
+        "Используется сохранённый в репозитории снимок от 29 ноября 2026. "
+        f"[Текущие данные CelesTrak GP]({SOURCE}). "
         "Положения рассчитаны через SGP4 в системе TEME."
     )
     minutes = st.slider("Минуты от 00:00 UTC 29 ноября 2026", 0, 240, 0, 5)
