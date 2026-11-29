@@ -147,3 +147,36 @@ def test_first_encounter_between_nodes():
                                       times, 5_000.0)
     assert moment.shape == (1,)
     assert moment[0] == pytest.approx(70.0 - np.sqrt(21.0) * 10.0, abs=1.0)
+
+
+@pytest.mark.parametrize(("distance_m", "speed_mps", "expected"), [
+    (5100.0, 100.0, []),
+    (11100.0, -100.0, []),
+    (4900.0, 100.0, [0.0]),
+    (10900.0, -100.0, [59.0]),
+])
+def test_first_encounter_respects_horizon(
+    monkeypatch, distance_m, speed_mps, expected,
+):
+    """Крайние полушаги не считают вход до начала и после конца."""
+    def linear_tracks(states, times):
+        """Прямолинейное движение без погрешности пропагатора.
+
+        Args:
+            states: Начальные состояния.
+            times: Сетка времени, с.
+
+        Returns:
+            Состояния с постоянной скоростью в моменты сетки.
+        """
+        tracks = np.repeat(states[:, None, :], len(times), axis=1)
+        tracks[..., :3] += times[None, :, None] * tracks[..., 3:]
+        return tracks
+
+    monkeypatch.setattr(breakup, "kepler_states", linear_tracks)
+    reference = np.zeros((1, 6))
+    fragment = np.array([[distance_m, 0.0, 0.0, speed_mps, 0.0, 0.0]])
+    moments = breakup.first_encounters(
+        fragment, reference, np.array([0.0, 60.0]), 5000.0,
+    )
+    np.testing.assert_allclose(moments, expected)

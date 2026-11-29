@@ -263,7 +263,7 @@ def first_encounters(cloud: np.ndarray, others: np.ndarray | None,
 
     Те же векторный Кеплер и линейный минимум на шаге, что в скрининге
     каталога (catalog.screen), без возмущений. Момент входа уточняется
-    по той же линейной модели внутри полушага, а не округляется до узла.
+    по линейной модели внутри полушага и горизонта прогноза.
 
     Args:
         cloud: (N, 6) объекты на t = 0, м и м/с.
@@ -279,9 +279,14 @@ def first_encounters(cloud: np.ndarray, others: np.ndarray | None,
     mine = kepler_states(cloud, times_s)
     tracks = mine if others is None else kepler_states(others, times_s)
     found = [np.empty(0)]
+    edge_shift_s = np.array([step / 4, -step / 4])[:, None]
     for index, track in enumerate(tracks):
         relative = (mine[index + 1:] if others is None else mine) - track[None]
         close = node_minima(relative, step) < radius_m
+        # Центры крайних полушагов сдвинуты внутрь горизонта.
+        edges = relative[:, (0, -1), :]
+        edges[..., :3] += edge_shift_s * edges[..., 3:]
+        close[:, (0, -1)] = node_minima(edges, step / 2) < radius_m
         pairs = np.flatnonzero(close.any(axis=1))
         nodes = close[pairs].argmax(axis=1)
         offsets = _entry_offsets(relative[pairs, nodes], radius_m, step / 2)
