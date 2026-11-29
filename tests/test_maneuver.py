@@ -196,3 +196,11 @@ def test_grid_expands_rtn_axes_in_stable_order(crossing):
     initial_radial = crossing.satellite.state0[:3] / 7e6
     np.testing.assert_allclose(candidates[0].dv_eci_mps, initial_radial)
     np.testing.assert_allclose(candidates[3].dv_eci_mps, [0, 0, -2])
+
+
+def test_full_budget_impulse_not_rejected_by_rounding():
+    """Импульс 100 % бюджета с нормой dv_max + 1 ulp допустим."""
+    limits = ManeuverLimits(0.1, 0.0, 1.0)
+    assert not limits.exceeds_dv(0.1000000000000001)
+    assert not limits.exceeds_dv(0.1)
+    assert limits.exceeds_dv(0.1001)

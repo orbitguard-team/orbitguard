@@ -79,9 +79,8 @@ class Expectation:
         distance_tol_m: Допуск сравнения дистанции, м.
         basis: Почему ожидается именно этот статус.
         witness: Для feasible — пример допустимого импульса.
-        shift_bound_m: Для no_feasible_candidate — верхняя граница
-            смещения спутника в момент исходного сближения при любом
-            импульсе в пределах окна и dv_max, м.
+        shift_bound_m: Для no_feasible_candidate — численная оценка
+            смещения спутника с запасом в момент исходного сближения, м.
     """
 
     status: models.Status
@@ -485,15 +484,15 @@ def _check_expectation(scenario: models.Scenario,
         impulse = expected.witness.impulse
         if not limits.t_earliest_s <= impulse.t_s <= limits.t_latest_s:
             raise ValueError("expected.witness_impulse.t_s: вне окна манёвра")
-        if impulse.dv_mps > limits.dv_max_mps:
+        if limits.exceeds_dv(impulse.dv_mps):
             raise ValueError("expected.witness_impulse: Δv больше dv_max")
         if expected.witness.min_distance_m < required_m:
             raise ValueError("expected.witness_impulse: импульс не даёт "
                              "безопасной дистанции")
     if has_bound and closest_m + expected.shift_bound_m >= required_m:
         raise ValueError(
-            "expected.shift_bound_m: оценка не доказывает отсутствие "
-            "решения (дистанция + смещение ≥ порога с запасом)")
+            "expected.shift_bound_m: дистанция + оценка смещения "
+            "достигают порога с запасом")
 
 
 def _read(path: str | pathlib.Path) -> dict[str, Any]:

@@ -87,7 +87,7 @@ def test_linear_minima_finds_miss_between_nodes():
 
 
 def _catalog(states: np.ndarray, base: models.Scenario) -> catalog.Catalog:
-    """Каталог из состояний без параметров тел.
+    """Каталог фрагментов: 0.4 кг, 0.03 м², Cd 2.2 (нужны для drag).
 
     Args:
         states: (N, 6) состояния.
@@ -98,7 +98,8 @@ def _catalog(states: np.ndarray, base: models.Scenario) -> catalog.Catalog:
     """
     count = len(states)
     return catalog.Catalog("test", base, np.arange(count),
-                           np.zeros(count, dtype=np.int8), states)
+                           np.zeros(count, dtype=np.int8), states,
+                           np.tile([0.4, 0.03, 2.2], (count, 1)))
 
 
 def test_screen_filters_by_altitude_and_flags_close(dangerous_base):
@@ -273,10 +274,12 @@ def test_late_impulse_new_conjunction_rejected(dangerous_base):
     и кандидат с новым сближением должен быть отвергнут.
     """
     sat0 = ref.elements_to_state(7_000e3, 0.0, 0.9, 0.3, 0.0, 0.0)
+    # Геометрия задана в центральном поле (_crossing — Кеплер).
     base = dataclasses.replace(
         dangerous_base, horizon_s=3_300.0,
         satellite=models.SpaceObject("sat", sat0),
-        limits=models.ManeuverLimits(50.0, 0.0, 3_000.0))
+        limits=models.ManeuverLimits(50.0, 0.0, 3_000.0),
+        forces=models.ForceModel())
     span = (0.0, base.horizon_s)
     nominal = catalog.propagate(base.satellite, base.epoch, span, base.forces)
     burn_state = nominal.state_at(120.0, side="left")
@@ -399,28 +402,48 @@ def _margin(check: catalog.CandidateCheck) -> float:
     return check.worst.distance_m if check.worst else math.inf
 
 
-def test_refinement_rescues_when_coarse_grid_has_no_safe_option():
+def test_refinement_rescues_when_coarse_grid_has_no_safe_option(
+        dangerous_base):
     """Сквозной случай: на грубой сетке безопасных нет, уточнение находит.
 
-    Демо-каталог с узким окном 5700–6500 с и Δv_max = 0,1 м/с: грубая
-    сетка проверяет только 5700 и 6500 с, оба момента опасны. Безопасный
-    участок (около 5850–6300 с) лежит между ними, его находит уточнение
-    вокруг вариантов, подошедших ближе всего к порогу.
+    Центральное поле, круговая орбита, окно 1000–1800 с и Δv_max = 10 м/с:
+    грубая сетка проверяет только 1000 и 1800 с. Исходная угроза
+    пересекает траекторию без манёвра в t = 5000 с, а на каждый из 12
+    грубых кандидатов (2 момента × ±T × 3 модуля) поставлена ловушка,
+    пересекающая его траекторию в t = 5800 с. Между узлами грубой сетки
+    ловушки уже далеко, и уточнение вокруг ближайших к порогу вариантов
+    находит безопасный момент внутри окна.
     """
-    cat = catalog.load_catalog(DEMO)
-    limits = models.ManeuverLimits(0.1, 5_700.0, 6_500.0)
-    cat = dataclasses.replace(
-        cat, base=dataclasses.replace(cat.base, limits=limits))
-    result = catalog.select_maneuver(cat)
+    sat0 = ref.elements_to_state(7_000e3, 0.0, 0.9, 0.3, 0.0, 0.0)
+    limits = models.ManeuverLimits(10.0, 1_000.0, 1_800.0)
+    base = dataclasses.replace(
+        dangerous_base, horizon_s=6_000.0,
+        satellite=models.SpaceObject("sat", sat0), limits=limits,
+        forces=models.ForceModel())
+    span = (0.0, base.horizon_s)
+    nominal = catalog.propagate(base.satellite, base.epoch, span, base.forces)
+    grid = catalog.build_rtn_candidates(
+        nominal, times_s=catalog.two_stage_times(limits,
+                                                 catalog.COARSE_STEP_S),
+        magnitudes_mps=[limits.dv_max_mps * f
+                        for f in catalog.BUDGET_FRACTIONS],
+        directions_rtn=catalog.DIRECTIONS_RTN)
+    traps = [_crossing(catalog.propagate(
+        base.satellite, base.epoch, span, base.forces,
+        impulses=(impulse,)).state_at(5_800.0), 5_800.0) for impulse in grid]
+    states = np.array([_crossing(nominal.state_at(5_000.0), 5_000.0),
+                       *traps])
+    result = catalog.select_maneuver(_catalog(states, base))
     coarse = [c for c in result.checks if c.stage == "грубая сетка"]
     fine = [c for c in result.checks if c.stage == "уточнение"]
-    assert {c.impulse.t_s for c in coarse} == {5_700.0, 6_500.0}
+    assert len(coarse) == len(grid) == 12
+    assert {c.impulse.t_s for c in coarse} == {1_000.0, 1_800.0}
     assert not any(c.admissible for c in coarse)
     assert result.status is models.Status.FEASIBLE
     chosen = next(c for c in result.checks if c.impulse is result.best)
     assert chosen.stage == "уточнение"
     assert limits.t_earliest_s < chosen.impulse.t_s < limits.t_latest_s
-    assert _margin(chosen) > cat.base.safe_distance_m
+    assert _margin(chosen) > base.safe_distance_m
     coarse_dv = {round(c.impulse.dv_mps, 6) for c in coarse}
     assert {round(c.impulse.dv_mps, 6) for c in fine} <= coarse_dv | {
         round(limits.dv_max_mps * f, 6) for f in catalog.FINE_FRACTIONS}

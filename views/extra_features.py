@@ -5,11 +5,14 @@
 
 import json
 from pathlib import Path
+from typing import Any
 
+import plotly.graph_objects as go
 import streamlit as st
 
 from orbitguard import catalog as fleet
 from orbitguard import models
+from orbitguard import probability as risk
 
 CATALOG_PATH = Path(__file__).resolve().parents[1] / "catalogs" / "demo"
 METERS_PER_KM = 1000
@@ -331,6 +334,164 @@ def _funnel(stats: fleet.Stats, threats: int) -> None:
         f"опасных: **{threats}**."
     )
 
+SIGMA_CHOICES_M = (100, 300, 1000, 3000)
+SAMPLE_CHOICES = (50_000, 200_000, 1_000_000)
+RISK_INTRO = """
+Минимальная дистанция выше считается по точно известным орбитам. На деле
+положение каждого объекта известно с ошибкой: по архиву прогнозов около
+0,3 км через 1 ч и 1–12 км через сутки. Поэтому разыгрываем много
+случайных вариантов ошибок обоих объектов (метод Монте-Карло) и считаем:
+
+* **Pc** — вероятность, что объекты сойдутся ближе суммы их размеров
+  (столкновение), оценка Монте-Карло;
+* **риск нарушения порога** — долю вариантов ближе порога безопасности.
+
+Ориентир NASA CARA: манёвр нужен, если Pc ≥ 1·10⁻⁴. Если выбранный манёвр
+этот порог не проходит, ищем самый дешёвый из безопасных вариантов, у
+которого Pc ниже. Решение принимается с запасом в три стандартные ошибки
+оценки; если Pc ближе к порогу, пишем, что при этом числе испытаний
+различить нельзя.
+
+Ошибка σ — заданное допущение, а не данные о реальных объектах: каталог
+синтетический, поэтому Pc здесь — иллюстрация метода, а не прогноз.
+"""
+
+
+def _pc(value: float) -> str:
+    """Вероятность в научной записи.
+
+    Args:
+        value: Вероятность.
+
+    Returns:
+        «1.05·10⁻³» как «1.05e-03».
+    """
+    return f"{value:.2e}"
+
+
+def _risk_metric(column: Any, title: str, item: risk.Risk) -> None:
+    """Pc, её ошибка и риск нарушения порога.
+
+    Args:
+        column: Колонка Streamlit.
+        title: Заголовок.
+        item: Риск.
+    """
+    column.metric(title, _pc(item.pc))
+    column.caption(f"± {item.pc_sigma:.1e} (1σ оценки) · порог нарушен в "
+                   f"{item.violation:.0%} испытаний")
+
+
+def _histogram(report: risk.RiskReport, threshold_m: float) -> go.Figure:
+    """Распределение минимального промаха до и после манёвра.
+
+    Args:
+        report: Результат risk.assess.
+        threshold_m: Порог безопасности, м.
+
+    Returns:
+        Гистограмма Plotly.
+    """
+    figure = go.Figure()
+    series = [("без манёвра", report.before)]
+    if report.after is not None:
+        series.append(("после манёвра", report.after))
+    if report.alternative_risk is not None:
+        series.append(("по правилу Pc", report.alternative_risk))
+    for name, item in series:
+        figure.add_trace(go.Histogram(x=item.miss_m, name=name, opacity=0.6,
+                                      nbinsx=80))
+    for value, label in ((report.uncertainty.hard_body_m, "столкновение"),
+                         (threshold_m, "порог")):
+        figure.add_vline(x=value, line_dash="dash", annotation_text=label)
+    figure.update_layout(barmode="overlay", height=360,
+                         xaxis_title="Промах до ближайшего объекта, м",
+                         yaxis_title="Число испытаний",
+                         margin={"l": 10, "r": 10, "t": 30, "b": 10})
+    return figure
+
+
+def _alternative(report: risk.RiskReport) -> None:
+    """Вывод по правилу Pc, если выбранный манёвр его не прошёл.
+
+    Args:
+        report: Результат risk.assess.
+    """
+    limit = report.pc_limit
+    if report.alternative is not None:
+        alt, alt_risk = report.alternative, report.alternative_risk
+        st.warning(
+            f"Выбранный манёвр не проходит Pc < {limit:g} с запасом. По "
+            f"правилу Pc подходит Δv = {alt.dv_mps:.3f} м/с, "
+            f"{_when(alt.t_s)}: Pc = {_pc(alt_risk.pc)} ± "
+            f"{alt_risk.pc_sigma:.1e}.")
+    else:
+        st.warning(f"Ни один из {report.tried} проверенных безопасных "
+                   f"вариантов не даёт Pc < {limit:g} с запасом.")
+
+
+def _risk_section(cat: fleet.Catalog, result: fleet.FleetResult) -> None:
+    """Оценка Pc методом Монте-Карло для угроз и выбранного манёвра.
+
+    Args:
+        cat: Каталог.
+        result: Результат select_maneuver.
+    """
+    st.subheader("Вероятность столкновения (Монте-Карло)")
+    with st.expander("Что здесь считается"):
+        st.markdown(RISK_INTRO)
+    left, middle, right = st.columns(3)
+    sigma = left.select_slider("Ошибка положения 1σ, м", SIGMA_CHOICES_M,
+                               value=300)
+    at_epoch = middle.radio(
+        "Ошибка задана", ("на момент сближения", "на начало расчёта"),
+        help="На начало расчёта — ошибка растёт вдоль орбиты к моменту "
+             "сближения.") == "на начало расчёта"
+    hard_body = right.number_input("Сумма размеров объектов, м", 1.0, 50.0,
+                                   20.0, step=1.0)
+    samples = st.select_slider("Число испытаний", SAMPLE_CHOICES,
+                               value=200_000, format_func=_num)
+    if st.button("Оценить вероятность столкновения"):
+        unc = risk.Uncertainty((float(sigma),) * 3, (float(sigma),) * 3,
+                               at_epoch=at_epoch, hard_body_m=hard_body,
+                               samples=samples)
+        with st.spinner("Испытания Монте-Карло…"):
+            try:
+                st.session_state["risk"] = risk.assess(cat, result, unc)
+            except models.PropagationError as exc:
+                st.error(f"Сбой распространения: {exc}")
+                return
+    report = st.session_state.get("risk")
+    if report is None:
+        return
+    threshold = cat.base.safe_distance_m
+    limit = report.pc_limit
+    cols = st.columns(2)
+    _risk_metric(cols[0], "Pc без манёвра", report.before)
+    if report.after is not None:
+        _risk_metric(cols[1], "Pc после манёвра", report.after)
+        decision = risk.verdict(report.after, limit)
+        if decision == "pass":
+            st.success(f"Выбранный манёвр проходит критерий Pc < {limit:g}.")
+        else:
+            if decision == "unclear":
+                st.info(f"Pc после манёвра неразличима с порогом {limit:g} "
+                        f"при {_num(report.after.samples)} испытаниях: "
+                        "увеличьте число испытаний.")
+            _alternative(report)
+    st.plotly_chart(_histogram(report, threshold), use_container_width=True)
+    st.caption(
+        f"{_num(report.before.samples)} испытаний, ошибка {_num(sigma)} м "
+        "по каждой оси у обоих объектов. Учтены объекты из таблицы выше. "
+        "Pc — условный Монте-Карло: ошибка спутника разыгрывается, по "
+        "ошибке объекта вероятность попадания считается точно. Прямой "
+        f"подсчёт попаданий: {report.before.hits} без манёвра.")
+    st.download_button(
+        "Скачать JSON с оценкой Pc",
+        json.dumps(risk.to_dict(report), ensure_ascii=False, indent=2,
+                   allow_nan=False),
+        file_name=f"{cat.name}-pc.json", mime="application/json")
+
 
 def show_catalog() -> None:
     """Прототип скрининга каталога и выбора манёвра."""
@@ -361,6 +522,7 @@ def show_catalog() -> None:
     if st.button("Проверить и подобрать манёвр", type="primary"):
         with st.spinner("Проверяем сближения и варианты манёвра…"):
             st.session_state["fleet"] = fleet.select_maneuver(cat)
+        st.session_state.pop("risk", None)
     result = st.session_state.get("fleet")
     if result is None:
         return
@@ -430,6 +592,8 @@ def show_catalog() -> None:
                    allow_nan=False),
         file_name=f"{cat.name}-result.json", mime="application/json",
     )
+    if result.status is not models.Status.PROPAGATION_FAILED:
+        _risk_section(cat, result)
 
 
 show_catalog()

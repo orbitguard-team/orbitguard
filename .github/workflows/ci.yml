@@ -37,6 +37,22 @@ jobs:
       - name: pytest
         run: python -m pytest
 
+  scenarios-windows:
+    name: scenario generator (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install scenario test dependencies
+        run: python -m pip install -e ".[dev]"
+
+      - name: Check stored scenarios
+        run: python -m pytest -q tests/test_scenarios.py
+
   style:
     name: style (pylint)
     runs-on: ubuntu-latest

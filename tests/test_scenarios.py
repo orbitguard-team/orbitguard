@@ -1,10 +1,13 @@
 """Тесты сценариев OG-06 (#6): формат, происхождение и ожидаемые статусы.
 
-Эталоны — аналитика задачи двух тел (уравнение Кеплера, линейная теория
-Клохесси — Уилтшира) и независимый численный расчёт OG-02/OG-03, а не
-повтор вывода генератора. Описание — docs/scenarios.md.
+Сценарии построены с моделью сил J2 + атмосфера + Луна + Солнце.
+Эталоны — численный расчёт OG-02/OG-03 (RK45 и поиск сближения, а не
+обратный перенос DOP853 генератора) и аналитика задачи двух тел для
+справочного модуля tools/twobody_reference.py (уравнение Кеплера, линейная
+теория Клохесси — Уилтшира). Описание — docs/scenarios.md.
 """
 
+import dataclasses
 import importlib.util
 import json
 import math
@@ -31,6 +34,8 @@ KEPLER_POSITION_TOL_M = 1e-5
 KEPLER_VELOCITY_TOL_MPS = 1e-8
 INVARIANT_REL_TOL = 1e-12
 # МКС-подобная орбита по BACKLOG OG-06: ≈420 км, наклонение 51.6°.
+# Высота над сферой на всём горизонте (оскулирующие перигей и апогей с J2
+# колеблются на ±10 км и для этой проверки не подходят).
 ISS_ALTITUDE_RANGE_M = (400e3, 440e3)
 ISS_INCLINATION_DEG = 51.6
 ISS_INCLINATION_TOL_DEG = 0.1
@@ -137,24 +142,31 @@ def test_files_are_canonical_and_roundtrip(tmp_path: pathlib.Path):
 
 def test_stored_states_match_generator():
     """Файлы воспроизводятся генератором из документированных параметров."""
-    assert not build.check(build.build_all())
+    differences = build.check(build.build_all())
+    assert not differences, "\n".join(differences)
 
 
 def test_iss_like_satellite_orbit():
     """Спутник на МКС-подобной орбите: ≈420 км, наклонение 51.6°."""
+    propagation = pytest.importorskip("orbitguard.propagation")
     for scenario, _ in _loaded().values():
-        info = ref.describe_orbit(scenario.satellite.state0)
+        track = propagation.propagate(
+            scenario.satellite, scenario.epoch, (0.0, scenario.horizon_s),
+            scenario.forces, numerics=scenario.numerics)
+        altitude_m = (np.linalg.norm(track.states[:, :3], axis=1)
+                      - constants.EARTH_RADIUS_M)
         low, high = ISS_ALTITUDE_RANGE_M
-        assert low <= info["perigee_alt_m"] <= info["apogee_alt_m"] <= high
+        assert low <= altitude_m.min() <= altitude_m.max() <= high
+        info = ref.describe_orbit(scenario.satellite.state0)
         assert (abs(info["inclination_deg"] - ISS_INCLINATION_DEG)
                 <= ISS_INCLINATION_TOL_DEG)
 
 
-def test_forces_are_supported_baseline():
-    """Сценарии построены и проверены только для центрального поля."""
+def test_forces_are_full_default_model():
+    """Сценарии построены и проверены со всеми возмущениями OG-02."""
     for scenario, _ in _loaded().values():
         assert scenario.forces == models.ForceModel(
-            j2=False, drag=False, moon=False, sun=False, density_scale=1.0)
+            j2=True, drag=True, moon=True, sun=True, density_scale=1.0)
 
 
 def test_contract_example_loads():
@@ -403,47 +415,10 @@ def test_kepler_period_returns_and_reverses():
                     < KEPLER_VELOCITY_TOL_MPS)
 
 
-def test_designed_tca_is_global_minimum():
-    """Заданное сближение — глобальный минимум на горизонте.
-
-    Остальные локальные минимумы и границы дальше порога с запасом,
-    поэтому манёвр решает одну опасную встречу.
-    """
-    for name, (scenario, expected) in _loaded().items():
-        minima = ref.approaches(ref.Track(scenario.satellite.state0),
-                                  ref.Track(scenario.debris.state0),
-                                  scenario.horizon_s)
-        found = ref.closest(minima)
-        assert found.t_s == pytest.approx(expected.closest.t_s, abs=1e-6)
-        assert found.distance_m == pytest.approx(
-            expected.closest.distance_m, abs=1e-6)
-        assert found.rel_speed_mps == pytest.approx(
-            expected.closest.rel_speed_mps, abs=1e-6)
-        others = [item for item in minima if item.t_s != found.t_s]
-        assert all(item.distance_m >= _required_m(scenario)
-                   for item in others), name
-
-
 def test_encounters_are_high_speed_crossings():
     """Встречи «под углом», как типично в LEO: 10–15 км/с."""
     for scenario, expected in _loaded().values():
         assert 10e3 <= expected.closest.rel_speed_mps <= 15e3, scenario.name
-
-
-def test_feasible_witness_is_admissible():
-    """Пример импульса в пределах окна и dv_max даёт безопасную дистанцию."""
-    scenario, expected = _loaded()["dangerous_feasible"]
-    impulse = expected.witness.impulse
-    sat = ref.Track(scenario.satellite.state0, impulse.t_s,
-                      impulse.dv_eci_mps)
-    minima = ref.approaches(sat, ref.Track(scenario.debris.state0),
-                              scenario.horizon_s)
-    assert ref.closest(minima).distance_m == pytest.approx(
-        expected.witness.min_distance_m, abs=1e-6)
-    assert expected.witness.min_distance_m >= _required_m(scenario)
-    at_burn = ref.kepler(scenario.satellite.state0, impulse.t_s)[0]
-    dv_rtn = ref.rtn_basis(at_burn).T @ impulse.dv_eci_mps
-    np.testing.assert_allclose(dv_rtn, [0.0, 0.1, 0.0], atol=1e-15)
 
 
 def _cw_sigma_max(mean_motion_radps: float, tau_s: float) -> float:
@@ -466,12 +441,8 @@ def _cw_sigma_max(mean_motion_radps: float, tau_s: float) -> float:
     return float(np.linalg.svd(stm, compute_uv=False)[0])
 
 
-def test_no_solution_bound_proves_infeasibility():
-    """Ни один импульс в пределах не уводит дальше порога.
-
-    Граница из файла ≥ dv_max·σ_max(Φ_rv), σ_max сверено с линейной теорией
-    Клохесси — Уилтшира, и d + граница < порог + запас.
-    """
+def test_late_warning_shift_estimate_matches_two_body_reference():
+    """Оценка смещения сопоставима с численной оценкой в задаче двух тел."""
     scenario, expected = _loaded()["late_warning_no_solution"]
     tca_s = expected.closest.t_s
     bound = ref.shift_bound(scenario.satellite.state0, tca_s,
@@ -486,24 +457,27 @@ def test_no_solution_bound_proves_infeasibility():
         _cw_sigma_max(mean_motion, worst_tau_s), rel=CW_REL_TOL)
 
 
-def test_no_solution_random_impulses_stay_unsafe():
-    """Случайные допустимые импульсы (seed 0) не дают безопасности."""
-    scenario, _ = _loaded()["late_warning_no_solution"]
-    rng = np.random.default_rng(0)
-    limits = scenario.limits
-    deb = ref.Track(scenario.debris.state0)
-    for _ in range(20):
-        direction = rng.normal(size=3)
-        dv = limits.dv_max_mps * direction / np.linalg.norm(direction)
-        t_s = rng.uniform(limits.t_earliest_s, limits.t_latest_s)
-        sat = ref.Track(scenario.satellite.state0, t_s, dv)
-        minima = ref.approaches(sat, deb, scenario.horizon_s)
-        assert ref.closest(minima).distance_m < _required_m(scenario)
-
-
 # ---------------------------------------------------------------------------
 # Независимый численный расчёт OG-02 и OG-03
 # ---------------------------------------------------------------------------
+
+def _burn_basis(scenario: models.Scenario, t_s: float) -> np.ndarray:
+    """Базис RTN спутника без манёвра в момент t_s по RK45.
+
+    Args:
+        scenario: Сценарий.
+        t_s: Момент, с от эпохи сценария.
+
+    Returns:
+        Матрица (3, 3): столбцы R, T, N в ECI.
+    """
+    propagation = pytest.importorskip(
+        "orbitguard.propagation", reason="ждёт OG-02 (#2)")
+    track = propagation.propagate(
+        scenario.satellite, scenario.epoch, (0.0, scenario.horizon_s),
+        scenario.forces, numerics=scenario.numerics)
+    return ref.rtn_basis(track.state_at(t_s))
+
 
 def _numeric(
     scenario: models.Scenario,
@@ -548,12 +522,51 @@ def test_numerical_closest_approach_matches_design(name: str):
         expected.closest.distance_m, abs=expected.distance_tol_m)
     safe = result.closest.distance_m >= _required_m(scenario)
     assert safe == (expected.status == models.Status.ALREADY_SAFE)
+    assert result.closest.rel_speed_mps == pytest.approx(
+        expected.closest.rel_speed_mps, rel=1e-6)
+
+
+@pytest.mark.parametrize("name", ["safe_flyby", "dangerous_feasible",
+                                  "late_warning_no_solution"])
+def test_designed_tca_is_only_close_approach(name: str):
+    """Остальные минимумы и границы дальше порога с запасом.
+
+    Поэтому манёвр решает одну опасную встречу.
+
+    Args:
+        name: Имя сценария.
+    """
+    scenario, expected = _loaded()[name]
+    result = _numeric(scenario)
+    others = [item for item in result.all_minima
+              if abs(item.t_s - expected.closest.t_s) > expected.time_tol_s]
+    assert len(others) == len(result.all_minima) - 1
+    assert all(item.distance_m >= _required_m(scenario) for item in others)
+
+
+def test_without_perturbations_geometry_moves():
+    """Сценарий построен с возмущениями: без них сближение смещается.
+
+    Проверяет, что модель сил в файле действительно нужна: в центральном
+    поле дистанция в заданный момент отличается на километры.
+    """
+    scenario, expected = _loaded()["dangerous_feasible"]
+    plain = _numeric(dataclasses.replace(scenario,
+                                         forces=models.ForceModel()))
+    assert plain.closest.distance_m > 10 * scenario.safe_distance_m
+    assert expected.closest.distance_m < scenario.safe_distance_m
 
 
 def test_numerical_witness_is_safe():
     """Численно после примера манёвра дистанция безопасна на всём горизонте."""
     scenario, expected = _loaded()["dangerous_feasible"]
-    result = _numeric(scenario, impulses=(expected.witness.impulse,))
+    impulse = expected.witness.impulse
+    limits = scenario.limits
+    assert limits.t_earliest_s <= impulse.t_s <= limits.t_latest_s
+    assert impulse.dv_mps <= limits.dv_max_mps
+    dv_rtn = _burn_basis(scenario, impulse.t_s).T @ impulse.dv_eci_mps
+    np.testing.assert_allclose(dv_rtn, [0.0, 0.1, 0.0], atol=1e-12)
+    result = _numeric(scenario, impulses=(impulse,))
     assert result.closest.distance_m == pytest.approx(
         expected.witness.min_distance_m, abs=expected.distance_tol_m)
     assert result.closest.distance_m >= _required_m(scenario)
@@ -564,13 +577,61 @@ def test_numerical_worst_impulses_stay_unsafe():
     scenario, _ = _loaded()["late_warning_no_solution"]
     limits = scenario.limits
     for t_s in (limits.t_earliest_s, limits.t_latest_s):
-        at_burn = ref.kepler(scenario.satellite.state0, t_s)[0]
-        basis = ref.rtn_basis(at_burn)
+        basis = _burn_basis(scenario, t_s)
         for axis in range(3):
             for sign in (1.0, -1.0):
                 dv = sign * limits.dv_max_mps * basis[:, axis]
                 result = _numeric(scenario, (models.Impulse(t_s, dv),))
                 assert result.closest.distance_m < _required_m(scenario)
+
+
+def test_numerical_random_impulses_stay_unsafe():
+    """Случайные допустимые импульсы (seed 0) не дают безопасности."""
+    scenario, _ = _loaded()["late_warning_no_solution"]
+    rng = np.random.default_rng(0)
+    limits = scenario.limits
+    for _ in range(10):
+        direction = rng.normal(size=3)
+        dv = limits.dv_max_mps * direction / np.linalg.norm(direction)
+        t_s = float(rng.uniform(limits.t_earliest_s, limits.t_latest_s))
+        result = _numeric(scenario, (models.Impulse(t_s, dv),))
+        assert result.closest.distance_m < _required_m(scenario)
+
+
+def test_numerical_shift_within_bound():
+    """Проверенные импульсы дают смещение в TCA в пределах оценки.
+
+    Худшее направление — главный сингулярный вектор конечно-разностной
+    матрицы смещений RK45 в начале окна (там τ и смещение наибольшие).
+    """
+    propagation = pytest.importorskip("orbitguard.propagation")
+    scenario, expected = _loaded()["late_warning_no_solution"]
+    limits, tca_s = scenario.limits, expected.closest.t_s
+    span = (0.0, tca_s)
+
+    def shift(dv_eci: np.ndarray) -> np.ndarray:
+        """Смещение спутника в TCA после импульса в начале окна.
+
+        Args:
+            dv_eci: Импульс (3,), м/с.
+
+        Returns:
+            Смещение (3,), м.
+        """
+        impulses = (models.Impulse(limits.t_earliest_s, dv_eci),)
+        moved = propagation.propagate(
+            scenario.satellite, scenario.epoch, span, scenario.forces,
+            numerics=scenario.numerics, impulses=impulses)
+        return moved.state_at(tca_s)[:3] - nominal
+
+    nominal = propagation.propagate(
+        scenario.satellite, scenario.epoch, span, scenario.forces,
+        numerics=scenario.numerics).state_at(tca_s)[:3]
+    columns = [shift(limits.dv_max_mps * axis) for axis in np.eye(3)]
+    worst = np.linalg.svd(np.column_stack(columns))[2][0]
+    for sign in (1.0, -1.0):
+        moved_m = np.linalg.norm(shift(sign * limits.dv_max_mps * worst))
+        assert moved_m <= expected.shift_bound_m
 
 
 @pytest.mark.parametrize("name", ["safe_flyby", "dangerous_feasible",
@@ -592,8 +653,7 @@ def test_expected_status_matches_result(name: str):
     if expected.witness is not None:
         candidates.append(expected.witness.impulse)
     for t_s in (limits.t_earliest_s, limits.t_latest_s):
-        basis = ref.rtn_basis(
-            ref.kepler(scenario.satellite.state0, t_s)[0])
+        basis = _burn_basis(scenario, t_s)
         for axis in range(3):
             for sign in (1.0, -1.0):
                 candidates.append(models.Impulse(
