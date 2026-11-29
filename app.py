@@ -963,4 +963,6 @@ if __name__ == "__main__":
         st.Page("views/extra_features.py", title="Доп. функции"),
         st.Page("views/debris_clusters.py", title="Скопления обломков"),
         st.Page("views/breakup_forecast.py", title="Прогноз разрушения"),
+        st.Page("views/real_data_check.py",
+                title="Проверка на реальных данных"),
     ]).run()
