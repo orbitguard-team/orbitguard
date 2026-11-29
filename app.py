@@ -962,4 +962,5 @@ if __name__ == "__main__":
         st.Page(main, title="Анализ пары", default=True),
         st.Page("views/extra_features.py", title="Доп. функции"),
         st.Page("views/debris_clusters.py", title="Скопления обломков"),
+        st.Page("views/breakup_forecast.py", title="Прогноз разрушения"),
     ]).run()
