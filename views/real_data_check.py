@@ -6,15 +6,35 @@
 """
 
 import datetime
+import importlib
 import math
 import pathlib
+import sys
+from typing import Any
 
 import plotly.graph_objects as go
 import streamlit as st
 
-from orbitguard import archive, models
+from orbitguard import archive, models, real_scenario
+from orbitguard import probability as risk
 
-DATA_DIR = pathlib.Path(__file__).resolve().parents[1] / "data"
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+# Расчёт и графики основного экрана (app.py в корне репозитория).
+app = importlib.import_module("app")
+
+DATA_DIR = ROOT / "data"
+# Испытаний Монте-Карло: условная оценка Pc точна уже на десятках тысяч.
+PC_SAMPLES = 20_000
+SCENARIO_INTRO = """
+**Сценарий уклонения на реальной орбите.** Спутник — МКС: положение,
+скорость, масса, площадь и Cd взяты из выбранного файла NASA. Обломок —
+**синтетический**: он подлетает к МКС через заданное время на заданную
+дистанцию сбоку под углом 30°. Дальше обычный расчёт OrbitGuard со всеми
+силами (J2, атмосфера, Луна, Солнце): поиск сближения, вероятность
+столкновения Pc (Монте-Карло), самый дешёвый манёвр, 3D до и после.
+"""
 OEM_SUFFIXES = (".txt", ".oem")
 SECONDS_PER_HOUR = archive.SECONDS_PER_HOUR
 METERS_PER_KM = archive.METERS_PER_KM
@@ -249,6 +269,90 @@ def show_check() -> None:
     if ephemeris.mass_kg is None:
         st.caption("В файле нет MASS/DRAG_AREA/DRAG_COEFF, поэтому наборы с "
                    "атмосферой пропущены.")
+    show_scenario(ephemeris, path)
+
+
+def _pc_text(item: risk.Risk) -> str:
+    """Pc с ошибкой оценки.
+
+    Args:
+        item: Риск одной траектории.
+
+    Returns:
+        Текст «1.1e-03 ± 2e-05».
+    """
+    return f"{item.pc:.1e} ± {item.pc_sigma:.0e}"
+
+
+def _show_pc(run: Any) -> None:
+    """Pc до и после манёвра по номинальным траекториям расчёта.
+
+    Args:
+        run: Результат app.calculate.
+    """
+    result = run.result
+    if result.before is None or run.before is None or run.debris is None:
+        return
+    unc = risk.Uncertainty(hard_body_m=real_scenario.ISS_HARD_BODY_M,
+                           samples=PC_SAMPLES)
+    name = run.scenario.debris.name
+    limit = run.scenario.safe_distance_m
+    before = risk.monte_carlo(
+        [risk.Pair(name, run.before, (), run.debris, result.before.closest)],
+        unc, limit)
+    columns = st.columns(2)
+    columns[0].metric("Pc без манёвра", _pc_text(before))
+    if run.after is not None and result.after is not None:
+        after = risk.monte_carlo(
+            [risk.Pair(name, run.after, (result.best,), run.debris,
+                       result.after.closest)], unc, limit)
+        columns[1].metric("Pc после манёвра", _pc_text(after))
+    st.caption(
+        f"Монте-Карло, {PC_SAMPLES:,} испытаний; σ положения 300 м по R, T, "
+        f"N у обоих объектов на момент сближения, радиус МКС "
+        f"{real_scenario.ISS_HARD_BODY_M:g} м. Порог NASA CARA — "
+        f"Pc < {risk.CARA_PC_LIMIT:.0e}.".replace(",", " "))
+
+
+def show_scenario(ephemeris: archive.Ephemeris, path: pathlib.Path) -> None:
+    """Сценарий уклонения: МКС из файла и синтетический обломок.
+
+    Args:
+        ephemeris: Выбранная эфемерида.
+        path: Её файл (ключ сохранённого расчёта).
+    """
+    st.divider()
+    st.subheader("Сценарий уклонения на реальной орбите МКС")
+    st.markdown(SCENARIO_INTRO)
+    if ephemeris.mass_kg is None:
+        st.info("Нужен файл с MASS, DRAG_AREA и DRAG_COEFF.")
+        return
+    left, middle, right = st.columns(3)
+    tca_h = left.number_input("Сближение через, ч", 1.0, 3.5, 3.0, 0.5)
+    miss = middle.number_input("Дистанция сближения, м", 10.0, 900.0,
+                               100.0, 10.0)
+    budget = right.number_input("Бюджет Δv, м/с", 0.05, 2.0, 0.5, 0.05)
+    key = (path.name, tca_h, miss, budget)
+    if st.button("Рассчитать сценарий", type="primary"):
+        setup = real_scenario.Setup(
+            tca_s=tca_h * SECONDS_PER_HOUR, miss_m=miss, dv_max_mps=budget,
+            t_latest_s=max(tca_h - 1.0, 0.5) * SECONDS_PER_HOUR)
+        with st.spinner("Строим обломок и ищем манёвр…"):
+            try:
+                scenario = real_scenario.build(ephemeris, setup)
+                st.session_state["iss_run"] = (key, app.calculate(scenario))
+            except (ValueError, models.PropagationError) as exc:
+                st.error(f"Сценарий не рассчитан: {exc}")
+                return
+    saved = st.session_state.get("iss_run")
+    if saved is None or saved[0] != key:
+        st.caption("Нажмите «Рассчитать сценарий» (около 10–20 с).")
+        return
+    run = saved[1]
+    st.info(f"Спутник — реальные данные NASA, МКС на "
+            f"{_utc(run.scenario.epoch)}. Обломок — синтетические данные.")
+    _show_pc(run)
+    app.show_result(run)
 
 
 show_check()
