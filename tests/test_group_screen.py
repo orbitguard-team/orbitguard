@@ -18,7 +18,9 @@ def test_envelope_covers_relative_motion_between_nodes():
     objects[:, :, 0] = 5000
     objects[0, :, 3] = -160
     track = np.zeros((2, 6))
-    group, = envelopes(objects, np.arange(3), eps_km=1, half_s=30)
+    groups = envelopes(objects, np.arange(3), eps_km=1, half_s=30)
+    assert len(groups) == 1
+    group = groups[0]
     assert not group.separated(track, 30, 1000)
     track[:, 0] = -10000
     assert group.separated(track, 30, 1000)
