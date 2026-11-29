@@ -811,9 +811,10 @@ def save_catalog_sqlite(path: str | pathlib.Path, catalog: Catalog, *,
             catalog.label(index), *map(float, states[index]), *physics,
         ))
 
-    with closing(sqlite3.connect(path)) as connection:
-        connection.execute(f"PRAGMA user_version = {SQLITE_SCHEMA_VERSION}")
-        connection.executescript("""
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.executescript(f"""
+            BEGIN IMMEDIATE;
+            PRAGMA user_version = {SQLITE_SCHEMA_VERSION};
             DROP TABLE IF EXISTS catalog_objects;
             DROP TABLE IF EXISTS catalog_metadata;
             CREATE TABLE catalog_metadata (
@@ -847,7 +848,6 @@ def save_catalog_sqlite(path: str | pathlib.Path, catalog: Catalog, *,
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             rows,
         )
-        connection.commit()
 
 
 def load_catalog_sqlite(path: str | pathlib.Path) -> Catalog:

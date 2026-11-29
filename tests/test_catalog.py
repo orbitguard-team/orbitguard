@@ -171,6 +171,36 @@ def test_sqlite_catalog_roundtrip(tmp_path, dangerous_base):
     assert loaded.base.name == dangerous_base.name
 
 
+def test_sqlite_catalog_failed_replacement_preserves_existing(
+    tmp_path, dangerous_base,
+):
+    """Ошибка вставки откатывает замену старых таблиц и метаданных."""
+    states = np.array([_circular(420e3), _circular(800e3)])
+    original = catalog.Catalog(
+        "original", dangerous_base, np.array([7, 8]), np.array([0, 0]),
+        states, names={7: "семь"}, source="original source",
+    )
+    path = tmp_path / "catalog.sqlite3"
+    scenario = os.path.relpath(
+        ROOT / "scenarios" / "dangerous_feasible.json", tmp_path,
+    )
+    catalog.save_catalog_sqlite(path, original, base_scenario=scenario)
+    invalid = dataclasses.replace(
+        original, ids=np.array([9, 9]), name="replacement",
+        states=states * 1.01,
+    )
+
+    with pytest.raises(sqlite3.IntegrityError, match="UNIQUE"):
+        catalog.save_catalog_sqlite(path, invalid, base_scenario=scenario)
+
+    loaded = catalog.load_catalog_sqlite(path)
+    np.testing.assert_array_equal(loaded.ids, original.ids)
+    np.testing.assert_array_equal(loaded.states, original.states)
+    assert loaded.name == original.name
+    assert loaded.source == original.source
+    assert loaded.label(0) == original.label(0)
+
+
 def test_sqlite_catalog_rejects_empty_and_unknown_version(tmp_path):
     """Пустая база и неизвестная версия схемы дают понятную ошибку."""
     empty = tmp_path / "empty.sqlite3"
