@@ -130,3 +130,20 @@ def test_first_encounters_counts_pairs_once():
     moments = breakup.first_encounters(np.array([a]), np.array([b, far]),
                                        times, 5_000.0)
     np.testing.assert_array_equal(moments, [0.0])
+
+
+def test_first_encounter_between_nodes():
+    """Вход в радиус между узлами получает момент входа, а не узла."""
+    times = np.arange(0.0, 300.0, 60.0)
+    speed = 100.0
+    # Прямолинейное сближение: 2 км по оси y, далеко по оси x.
+    base = _circular(700e3)
+    other = base.copy()
+    other[1] += 2_000.0
+    other[0] += speed * 70.0
+    other[3] -= speed
+    # Ближе 5 км: |(7000 − 100t, 2000)| < 5000 ⇒ t > 70 − √21·10 ≈ 24.2 с.
+    moment = breakup.first_encounters(np.array([base]), np.array([other]),
+                                      times, 5_000.0)
+    assert moment.shape == (1,)
+    assert moment[0] == pytest.approx(70.0 - np.sqrt(21.0) * 10.0, abs=1.0)

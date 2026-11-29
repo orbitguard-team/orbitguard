@@ -235,12 +235,35 @@ def on_orbit(states: np.ndarray) -> np.ndarray:
     return np.isfinite(perigee) & (perigee > MIN_ALTITUDE_M)
 
 
+def _entry_offsets(relative: np.ndarray, radius_m: float,
+                   half_s: float) -> np.ndarray:
+    """Момент входа в радиус по линейному движению около узла.
+
+    Решает |p + w·τ| = R и берёт меньший корень на полушаге [−h, h].
+
+    Args:
+        relative: (K, 6) относительные состояния в узлах, м и м/с.
+        radius_m: Радиус, м.
+        half_s: Полушаг сетки h, с.
+
+    Returns:
+        (K,) смещение τ от узла, с; −h, если пара уже внутри.
+    """
+    position, velocity = relative[:, :3], relative[:, 3:]
+    speed2 = np.maximum(np.einsum("ij,ij->i", velocity, velocity), 1e-12)
+    along = np.einsum("ij,ij->i", position, velocity)
+    gap = np.einsum("ij,ij->i", position, position) - radius_m**2
+    root = np.sqrt(np.maximum(along**2 - speed2 * gap, 0.0))
+    return np.clip((-along - root) / speed2, -half_s, half_s)
+
+
 def first_encounters(cloud: np.ndarray, others: np.ndarray | None,
                      times_s: np.ndarray, radius_m: float) -> np.ndarray:
-    """Первое сближение каждой пары ближе радиуса.
+    """Первый вход каждой пары в радиус опасного сближения.
 
     Те же векторный Кеплер и линейный минимум на шаге, что в скрининге
-    каталога (catalog.screen), без возмущений.
+    каталога (catalog.screen), без возмущений. Момент входа уточняется
+    по той же линейной модели внутри полушага, а не округляется до узла.
 
     Args:
         cloud: (N, 6) объекты на t = 0, м и м/с.
@@ -250,15 +273,18 @@ def first_encounters(cloud: np.ndarray, others: np.ndarray | None,
         radius_m: Радиус опасного сближения, м.
 
     Returns:
-        Моменты первого сближения пар по возрастанию, с.
+        Моменты первого входа пар по возрастанию, с.
     """
     step = float(times_s[1] - times_s[0])
     mine = kepler_states(cloud, times_s)
     tracks = mine if others is None else kepler_states(others, times_s)
     found = [np.empty(0)]
     for index, track in enumerate(tracks):
-        group = mine[index + 1:] if others is None else mine
-        close = node_minima(group - track[None], step) < radius_m
-        hit = close.any(axis=1)
-        found.append(times_s[close[hit].argmax(axis=1)])
+        relative = (mine[index + 1:] if others is None else mine) - track[None]
+        close = node_minima(relative, step) < radius_m
+        pairs = np.flatnonzero(close.any(axis=1))
+        nodes = close[pairs].argmax(axis=1)
+        offsets = _entry_offsets(relative[pairs, nodes], radius_m, step / 2)
+        found.append(np.clip(times_s[nodes] + offsets, times_s[0],
+                             times_s[-1]))
     return np.sort(np.concatenate(found))
