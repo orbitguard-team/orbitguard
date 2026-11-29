@@ -55,10 +55,9 @@ CHECK_ABS_TOL = 1e-4
 # ошибки RK45 сценария (rtol 1e-10) и допуска DISTANCE_TOL_M.
 SHIFT_RTOL = 1e-13
 SHIFT_ATOL = 1e-9
-# Проверка границы смещения late_warning с возмущениями: шаг по моменту
-# импульса, с, и доля запаса к двухтельной границе.
-BOUND_CHECK_STEP_S = 30.0
-PERTURBATION_ALLOWANCE = 0.01
+# Граница смещения late_warning в полной модели сил: шаг узлов по моменту
+# импульса, с. Между узлами учитывается норма разности Φ_rv соседей.
+PERTURBED_BOUND_STEP_S = 10.0
 
 
 # ---------------------------------------------------------------------------
@@ -401,7 +400,7 @@ class Built:
     expected: scenarios.Expectation
     minima: tuple[models.Approach, ...]
     bound: ref.ShiftBound | None = None
-    perturbed_shift_m: float | None = None
+    two_body_bound: ref.ShiftBound | None = None
 
 
 def _scenario(name: str, epoch: datetime.datetime, horizon_s: float,
@@ -545,53 +544,77 @@ def build_dangerous(sat0: np.ndarray) -> Built:
     return Built(scenario, expected, minima)
 
 
-def perturbed_shift_m(sat_late: np.ndarray, lead_s: float,
-                      epoch: datetime.datetime) -> float:
-    """Наибольшее смещение в TCA импульсом dv_max с моделью сил FORCES.
+def perturbed_shift_bound(sat_late: np.ndarray, start_s: float,
+                          lead_s: float) -> ref.ShiftBound:
+    """Граница |δr(TCA)| для |Δv| ≤ dv_max в окне с моделью сил FORCES.
 
-    Для каждого момента сетки BOUND_CHECK_STEP_S конечными разностями
-    строится dv_max·Φ_rv, затем импульс ±dv_max вдоль его главного
-    правого сингулярного вектора считается точно.
+    Та же схема, что ref.shift_bound, но в полной модели сил: в узлах
+    t_b с шагом PERTURBED_BOUND_STEP_S блок Φ_rv = ∂r(TCA)/∂v(t_b)
+    строится центральными разностями численного переноса shift_state.
+    Максимум по направлениям — σ_max(Φ_rv) (точно для линейной части);
+    между узлами добавляется наибольшая спектральная норма разности
+    Φ_rv соседних узлов; нелинейная часть измеряется точным переносом
+    ±dv_max вдоль худшего и осевых направлений и берётся с двукратным
+    запасом.
 
     Args:
-        sat_late: Состояние спутника на epoch (6,).
-        lead_s: Время от epoch до TCA, с.
-        epoch: Эпоха сценария.
+        sat_late: Состояние спутника на эпохе сценария (6,).
+        start_s: Эпоха сценария, с от EPOCH.
+        lead_s: Время от эпохи сценария до TCA, с.
 
     Returns:
-        Наибольшее найденное смещение, м.
+        Граница и её составляющие.
     """
-    sat = _body(sat_late, SATELLITE_PHYSICS)
-    span = (0.0, lead_s)
-    nominal = propagation.propagate(sat, epoch, span, FORCES,
-                                    numerics=NUMERICS).state_at(lead_s)[:3]
     limits = LATE_LIMITS
+    count = max(2, int(math.ceil(
+        (limits.t_latest_s - limits.t_earliest_s)
+        / PERTURBED_BOUND_STEP_S)) + 1)
+    burn_times = np.linspace(limits.t_earliest_s, limits.t_latest_s, count)
+    tca_s = start_s + lead_s
 
-    def shift(t_s: float, dv_eci: np.ndarray) -> np.ndarray:
-        """Смещение спутника в TCA после импульса.
+    def at_tca(state: np.ndarray, t_b: float) -> np.ndarray:
+        """Положение в TCA после переноса из t_b.
 
         Args:
-            t_s: Момент импульса, с.
-            dv_eci: Импульс (3,), м/с.
+            state: Состояние в момент t_b (6,).
+            t_b: Момент от эпохи сценария, с.
 
         Returns:
-            Смещение (3,), м.
+            Положение (3,), м.
         """
-        after = propagation.propagate(
-            sat, epoch, span, FORCES, numerics=NUMERICS,
-            impulses=(models.Impulse(t_s, dv_eci),))
-        return after.state_at(lead_s)[:3] - nominal
+        return shift_state(state, SATELLITE_PHYSICS, start_s + t_b,
+                           tca_s)[:3]
 
-    worst = 0.0
-    for t_s in np.arange(limits.t_earliest_s, limits.t_latest_s + 1e-9,
-                         BOUND_CHECK_STEP_S):
-        columns = [shift(float(t_s), limits.dv_max_mps * axis)
-                   for axis in np.eye(3)]
-        direction = np.linalg.svd(np.column_stack(columns))[2][0]
-        for sign in (1.0, -1.0):
-            worst = max(worst, float(np.linalg.norm(shift(
-                float(t_s), sign * limits.dv_max_mps * direction))))
-    return worst
+    stms, nonlinear, largest = [], 0.0, 0.0
+    state, previous_t = np.asarray(sat_late, dtype=float), 0.0
+    for t_b in burn_times:
+        state = shift_state(state, SATELLITE_PHYSICS, start_s + previous_t,
+                            start_s + t_b)
+        previous_t = float(t_b)
+        stm = np.empty((3, 3))
+        for axis in range(3):
+            delta = np.zeros(6)
+            delta[3 + axis] = ref.FD_STEP_MPS
+            stm[:, axis] = (at_tca(state + delta, t_b)
+                            - at_tca(state - delta, t_b)) / (
+                                2.0 * ref.FD_STEP_MPS)
+        stms.append(stm)
+        nominal = at_tca(state, t_b)
+        worst = np.linalg.svd(stm)[2][0]
+        for direction in (worst, *np.eye(3)):
+            for sign in (1.0, -1.0):
+                dv = sign * limits.dv_max_mps * direction
+                moved = at_tca(state + np.concatenate((np.zeros(3), dv)),
+                               t_b) - nominal
+                nonlinear = max(nonlinear,
+                                float(np.linalg.norm(moved - stm @ dv)))
+                largest = max(largest, float(np.linalg.norm(moved)))
+    sigma = max(float(np.linalg.norm(stm, 2)) for stm in stms)
+    between = max(float(np.linalg.norm(b - a, 2))
+                  for a, b in zip(stms, stms[1:]))
+    return ref.ShiftBound(
+        limits.dv_max_mps * (sigma + between) + 2.0 * nonlinear,
+        sigma, between, nonlinear, largest)
 
 
 def build_late(sat0: np.ndarray) -> Built:
@@ -603,8 +626,6 @@ def build_late(sat0: np.ndarray) -> Built:
     Returns:
         Сценарий late_warning_no_solution с границей смещения.
 
-    Raises:
-        ArithmeticError: Смещение с возмущениями превысило границу.
     """
     enc = MAIN_ENCOUNTER
     start_s = enc.tca_s - LATE_LEAD_S
@@ -615,12 +636,9 @@ def build_late(sat0: np.ndarray) -> Built:
     found = _designed(sat_tca, deb_tca, LATE_LEAD_S)
     minima = _checked_minima((sat_late, deb_late), LATE_HORIZON_S, found,
                              epoch)
-    bound = ref.shift_bound(sat_late, LATE_LEAD_S, LATE_LIMITS)
-    bound_m = math.ceil(bound.bound_m * (1.0 + PERTURBATION_ALLOWANCE))
-    perturbed_m = perturbed_shift_m(sat_late, LATE_LEAD_S, epoch)
-    if perturbed_m > bound_m:
-        raise ArithmeticError(
-            f"Смещение с возмущениями {perturbed_m:.1f} м > {bound_m} м")
+    two_body = ref.shift_bound(sat_late, LATE_LEAD_S, LATE_LIMITS)
+    bound = perturbed_shift_bound(sat_late, start_s, LATE_LEAD_S)
+    bound_m = math.ceil(bound.bound_m)
     scenario = _scenario(
         "late_warning_no_solution", epoch, LATE_HORIZON_S,
         (sat_late, deb_late), "Фрагмент i=82.6° №1 (синтетический)",
@@ -635,19 +653,22 @@ def build_late(sat0: np.ndarray) -> Built:
                f"импульс |Δv| ≤ {LATE_LIMITS.dv_max_mps} м/с в окне "
                f"[{LATE_LIMITS.t_earliest_s:.0f}, "
                f"{LATE_LIMITS.t_latest_s:.0f}] с смещает спутник в момент "
-               f"исходного TCA не более чем на {bound_m} м: граница "
-               f"задачи двух тел {bound.bound_m:.1f} м (матрица перехода "
-               f"Φ_rv, перебор момента с шагом {ref.BOUND_STEP_S:.0f} с, "
-               f"проверка нелинейности) плюс "
-               f"{PERTURBATION_ALLOWANCE:.0%} на возмущения; численно с "
-               f"J2, атмосферой, Луной и Солнцем наибольшее смещение "
-               f"{perturbed_m:.1f} м. Значит, дистанция в этот момент ≤ "
+               f"исходного TCA не более чем на {bound_m} м. Граница "
+               f"посчитана с J2, атмосферой, Луной и Солнцем: матрица "
+               f"перехода Φ_rv численно в узлах окна с шагом "
+               f"{PERTURBED_BOUND_STEP_S:.0f} с, σ_max = "
+               f"{bound.max_sigma_s:.1f} с (максимум по всем "
+               f"направлениям), между узлами + наибольшая норма разности "
+               f"Φ_rv соседних узлов {bound.lipschitz_s:.1f} с, "
+               f"нелинейность ×2 ({bound.nonlinear_m:.2e} м); для "
+               f"сравнения в задаче двух тел {two_body.bound_m:.1f} м. "
+               f"Значит, дистанция в этот момент ≤ "
                f"{found.distance_m:.0f} + {bound_m} < {_required_m():.0f} "
                f"м: безопасного манёвра в заданных пределах нет — для "
                f"любой сетки кандидатов."),
         shift_bound_m=float(bound_m))
     return Built(scenario, expected, minima, bound=bound,
-                 perturbed_shift_m=perturbed_m)
+                 two_body_bound=two_body)
 
 
 def min_along_track_dv(sat0: np.ndarray, deb0: np.ndarray, enc: Encounter,
@@ -823,9 +844,8 @@ def _describe(built: Built) -> list[str]:
             f"   граница смещения {bound.bound_m:.2f} м (σ_max="
             f"{bound.max_sigma_s:.1f} с, Δσ={bound.lipschitz_s:.3f} с, "
             f"нелинейность {bound.nonlinear_m:.2e} м, точный максимум "
-            f"{bound.max_actual_shift_m:.2f} м); с возмущениями "
-            f"{built.perturbed_shift_m:.2f} м, в файле "
-            f"{built.expected.shift_bound_m:.0f} м")
+            f"{bound.max_actual_shift_m:.2f} м; полная модель сил); "
+            f"задача двух тел {built.two_body_bound.bound_m:.2f} м")
     return lines
 
 
