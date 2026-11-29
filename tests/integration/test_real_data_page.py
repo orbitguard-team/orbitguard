@@ -39,3 +39,20 @@ def test_archive_compare_cli_prints_table(capsys, tmp_path):
     assert "+J2" in text and "1 ч, км" in text
     saved = json.loads(out.read_text(encoding="utf-8"))
     assert saved[0]["cases"]["+J2"]["error_1h_m"] < 1000.0
+
+
+def test_real_orbit_scenario_runs_from_page():
+    """Кнопка сценария: Pc до и после, манёвр и графики без ошибок."""
+    streamlit_testing = pytest.importorskip("streamlit.testing.v1")
+    pytest.importorskip("plotly")
+    page = streamlit_testing.AppTest.from_file(
+        str(PAGE), default_timeout=300).run()
+    button = next(b for b in page.button
+                  if b.label == "Рассчитать сценарий")
+    button.click().run()
+    assert not page.exception
+    metrics = {item.label: item.value for item in page.metric}
+    assert "Pc без манёвра" in metrics and "Pc после манёвра" in metrics
+    assert float(metrics["Минимум до"].split()[0]) == pytest.approx(
+        100.0, abs=1.0)
+    assert any("синтетические" in item.value for item in page.info)
