@@ -599,7 +599,7 @@ def select_maneuver(  # pylint: disable=too-many-locals,too-many-statements
             reason = ""
             if not limits.t_earliest_s <= impulse.t_s <= limits.t_latest_s:
                 reason = "Время импульса вне окна манёвра"
-            elif impulse.dv_mps > limits.dv_max_mps:
+            elif limits.exceeds_dv(impulse.dv_mps):
                 reason = "Превышен предел Δv"
             else:
                 try:

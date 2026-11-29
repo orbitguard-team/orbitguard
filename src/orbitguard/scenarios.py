@@ -485,7 +485,7 @@ def _check_expectation(scenario: models.Scenario,
         impulse = expected.witness.impulse
         if not limits.t_earliest_s <= impulse.t_s <= limits.t_latest_s:
             raise ValueError("expected.witness_impulse.t_s: вне окна манёвра")
-        if impulse.dv_mps > limits.dv_max_mps:
+        if limits.exceeds_dv(impulse.dv_mps):
             raise ValueError("expected.witness_impulse: Δv больше dv_max")
         if expected.witness.min_distance_m < required_m:
             raise ValueError("expected.witness_impulse: импульс не даёт "

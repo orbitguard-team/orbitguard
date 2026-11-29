@@ -12,6 +12,8 @@ from numpy.typing import NDArray
 from .constants import EARTH_RADIUS_M, MIN_ALTITUDE_M
 
 Array = NDArray[np.float64]
+# Относительный допуск сравнения |Δv| с бюджетом: ошибка нормы float64.
+DV_REL_TOL = 1e-12
 
 
 def finite(value: float, name: str, minimum: float = 0.0) -> None:
@@ -127,6 +129,21 @@ class ManeuverLimits:
             finite(getattr(self, name), name)
         if self.t_latest_s < self.t_earliest_s:
             raise ValueError("Конец окна манёвра раньше начала")
+
+    def exceeds_dv(self, dv_mps: float) -> bool:
+        """Превышает ли |Δv| бюджет с учётом округления float.
+
+        Импульс dv_max·(единичный вектор) имеет норму, которая может
+        отличаться от dv_max в последних битах; такой импульс не
+        превышает бюджет.
+
+        Args:
+            dv_mps: Модуль импульса, м/с.
+
+        Returns:
+            True, если dv_mps больше dv_max_mps более чем на DV_REL_TOL.
+        """
+        return dv_mps > self.dv_max_mps * (1.0 + DV_REL_TOL)
 
 
 @dataclass(frozen=True)
