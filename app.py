@@ -887,8 +887,8 @@ def settings(scenario: models.Scenario) -> tuple[dict, bool]:
     with st.expander("Дополнительные силы"):
         forces = {
             key: st.checkbox(
-                label, value=getattr(scenario.forces, key),
-                key=f"{prefix}-{key}", on_change=clear_run,
+                label, value=True, key=f"{prefix}-{key}",
+                on_change=clear_run,
             )
             for key, label in (
                 ("j2", "Несферичность Земли (J2)"),
