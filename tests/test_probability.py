@@ -194,7 +194,7 @@ def test_uncertainty_validation():
 
 
 @pytest.fixture(name="single_fragment_catalog")
-def fixture_single_fragment_catalog(base):
+def fixture_single_fragment_catalog(base: models.Scenario) -> catalog.Catalog:
     """Каталог с параметрами фрагмента из базового сценария.
 
     Args:
