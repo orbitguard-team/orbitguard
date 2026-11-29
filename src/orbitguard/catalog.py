@@ -812,9 +812,7 @@ def save_catalog_sqlite(path: str | pathlib.Path, catalog: Catalog, *,
         ))
 
     with closing(sqlite3.connect(path)) as connection:
-        connection.execute(
-            f"PRAGMA user_version = {SQLITE_SCHEMA_VERSION}"
-        )
+        connection.execute(f"PRAGMA user_version = {SQLITE_SCHEMA_VERSION}")
         connection.executescript("""
             DROP TABLE IF EXISTS catalog_objects;
             DROP TABLE IF EXISTS catalog_metadata;
@@ -933,7 +931,6 @@ def load_catalog_sqlite(path: str | pathlib.Path) -> Catalog:
         metadata["name"], base, ids, kinds, states,
         params, names, metadata["source"],
     )
-
 
 
 def _approach(item: models.Approach | None) -> dict[str, float] | None:
