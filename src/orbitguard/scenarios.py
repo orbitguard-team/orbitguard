@@ -307,12 +307,15 @@ def _parse_forces(data: Any, where: str) -> models.ForceModel:
     Raises:
         ValueError: Флаг силы не true/false.
     """
-    data = _check_keys(data, _field_names(models.ForceModel), where)
+    optional = frozenset({"egm96"})
+    data = _check_keys(data, _field_names(models.ForceModel) - optional,
+                       where, optional)
     flags = {}
-    for name in ("j2", "drag", "moon", "sun"):
-        if not isinstance(data[name], bool):
+    for name in ("j2", "drag", "moon", "sun", "egm96"):
+        value = data.get(name, False)
+        if not isinstance(value, bool):
             raise ValueError(f"{where}.{name}: ожидается true или false")
-        flags[name] = data[name]
+        flags[name] = value
     return models.ForceModel(
         density_scale=_number(data["density_scale"],
                               f"{where}.density_scale"),

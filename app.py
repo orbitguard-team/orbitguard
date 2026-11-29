@@ -892,6 +892,7 @@ def settings(scenario: models.Scenario) -> tuple[dict, bool]:
             )
             for key, label in (
                 ("j2", "Несферичность Земли (J2)"),
+                ("egm96", "Гравитация EGM96 8×8 (вместо J2)"),
                 ("drag", "Атмосферное сопротивление"),
                 ("moon", "Притяжение Луны"), ("sun", "Притяжение Солнца"),
             )

@@ -8,11 +8,12 @@ import numpy as np
 from scipy import integrate
 
 from orbitguard import constants, models
-from orbitguard.forces import drag, gravity, third_body
+from orbitguard.forces import drag, gravity, harmonics, third_body
 
 # Возмущения ForceModel в порядке суммирования; центральное поле — всегда.
 _PERTURBATIONS = (
     ("j2", gravity.accel_j2),
+    ("egm96", harmonics.accel_egm96),
     ("drag", drag.accel_drag),
     ("moon", third_body.accel_moon),
     ("sun", third_body.accel_sun),
@@ -114,7 +115,7 @@ def propagate(
         obj: Начальное состояние в ECI, м и м/с.
         epoch: Общая timezone-aware дата UTC для t=0.
         t_span_s: Интервал (0, T), T > 0, секунды.
-        forces: Включённые возмущения: J2, атмосфера, Луна, Солнце.
+        forces: Модель поля Земли и дополнительные возмущения.
         numerics: Допуски и максимальный шаг интегратора.
         impulses: Не более одного импульса ECI внутри [0, T].
 
@@ -138,7 +139,8 @@ def propagate(
     if start_s != 0 or end_s <= start_s:
         raise ValueError("t_span_s must be (0, T) with T > 0")
     perturbations = tuple(accel for name, accel in _PERTURBATIONS
-                          if getattr(forces, name))
+                          if getattr(forces, name)
+                          and not (name == "j2" and forces.egm96))
     if forces.drag:
         # Ошибка ввода видна сразу, а не на первом шаге интегратора.
         drag.ballistic_m2pkg(obj)

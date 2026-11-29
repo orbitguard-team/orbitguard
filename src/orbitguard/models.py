@@ -85,9 +85,10 @@ class ForceModel:
     moon: bool = False
     sun: bool = False
     density_scale: float = 1.0
+    egm96: bool = False
 
     def __post_init__(self) -> None:
-        for name in ("j2", "drag", "moon", "sun"):
+        for name in ("j2", "drag", "moon", "sun", "egm96"):
             if not isinstance(getattr(self, name), bool):
                 raise ValueError(f"{name} должен быть bool")
         finite(self.density_scale, "density_scale")

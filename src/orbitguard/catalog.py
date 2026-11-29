@@ -494,7 +494,8 @@ def select_maneuver(  # pylint: disable=too-many-locals,too-many-statements
     numerics = base.numerics
     forces = base.forces
     limits = base.limits
-    perturbed = forces.j2 or forces.drag or forces.moon or forces.sun
+    perturbed = any((forces.j2, forces.egm96, forces.drag,
+                     forces.moon, forces.sun))
     radius = base.safe_distance_m + (
         SCREEN_PAD_PERTURBED_M if perturbed else SCREEN_PAD_M)
     count = max(2, int(np.ceil(base.horizon_s / SCREEN_STEP_S)) + 1)
