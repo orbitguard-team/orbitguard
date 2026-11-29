@@ -142,7 +142,8 @@ def test_files_are_canonical_and_roundtrip(tmp_path: pathlib.Path):
 
 def test_stored_states_match_generator():
     """Файлы воспроизводятся генератором из документированных параметров."""
-    assert not build.check(build.build_all())
+    differences = build.check(build.build_all())
+    assert not differences, "\n".join(differences)
 
 
 def test_iss_like_satellite_orbit():
@@ -440,12 +441,8 @@ def _cw_sigma_max(mean_motion_radps: float, tau_s: float) -> float:
     return float(np.linalg.svd(stm, compute_uv=False)[0])
 
 
-def test_no_solution_bound_proves_infeasibility():
-    """Ни один импульс в пределах не уводит дальше порога.
-
-    Граница из файла ≥ dv_max·σ_max(Φ_rv), σ_max сверено с линейной теорией
-    Клохесси — Уилтшира, и d + граница < порог + запас.
-    """
+def test_late_warning_shift_estimate_matches_two_body_reference():
+    """Оценка смещения сопоставима с численной оценкой в задаче двух тел."""
     scenario, expected = _loaded()["late_warning_no_solution"]
     tca_s = expected.closest.t_s
     bound = ref.shift_bound(scenario.satellite.state0, tca_s,
@@ -602,7 +599,7 @@ def test_numerical_random_impulses_stay_unsafe():
 
 
 def test_numerical_shift_within_bound():
-    """С возмущениями смещение в TCA не больше границы из файла.
+    """Проверенные импульсы дают смещение в TCA в пределах оценки.
 
     Худшее направление — главный сингулярный вектор конечно-разностной
     матрицы смещений RK45 в начале окна (там τ и смещение наибольшие).

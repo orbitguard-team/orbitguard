@@ -45,14 +45,16 @@ OUT_DIR = ROOT / "scenarios"
 # остальное — запас на ошибку интегрирования (≪ 1 мм за 3 ч).
 TIME_TOL_S = 0.01
 DISTANCE_TOL_M = 1.0
-# Совпадение файла и генератора: разные libm (Linux, Windows) и порядок
-# операций дают разницу в младших битах, а адаптивный шаг обратного
-# интегрирования на часы её усиливает: шум 3e-16 во входах меняет
-# состояния на эпохе до 0.5 мм. Допуск абсолютный — 1 см (и 1 см/с),
-# с запасом ×20 к этому шуму и физически пренебрежимый по сравнению с
-# допуском сравнения 1 м.
+# Совпадение файла и генератора: разные libm и порядок операций дают
+# разницу в младших битах, а адаптивный шаг обратного интегрирования на
+# часы может её усилить. Допуск абсолютный — 0.1 мм (и 0.1 мм/с),
+# физически пренебрежимый по сравнению с допуском сравнения 1 м.
 CHECK_REL_TOL = 1e-12
-CHECK_ABS_TOL = 1e-2
+CHECK_ABS_TOL = 1e-4
+# Шум 3e-16 во входах обратного переноса менял положение до 0,5 мм.
+# Сохраняем запас для состояния на эпоху при смене платформы/libm.
+CHECK_POSITION_TOL_M = 1e-2
+CHECK_VELOCITY_TOL_MPS = 1e-2
 # Обратный перенос DOP853: ошибка ≪ 1 мм за 3 ч, т. е. много меньше
 # ошибки RK45 сценария (rtol 1e-10) и допуска DISTANCE_TOL_M.
 SHIFT_RTOL = 1e-13
@@ -565,7 +567,7 @@ def perturbed_shift_bound(sat_late: np.ndarray, start_s: float,
         lead_s: Время от эпохи сценария до TCA, с.
 
     Returns:
-        Граница и её составляющие.
+        Численная оценка смещения и её составляющие.
     """
     limits = LATE_LIMITS
     count = max(2, int(math.ceil(
@@ -651,23 +653,10 @@ def build_late(sat0: np.ndarray) -> Built:
     expected = scenarios.Expectation(
         status=models.Status.NO_FEASIBLE_CANDIDATE, closest=found,
         time_tol_s=TIME_TOL_S, distance_tol_m=DISTANCE_TOL_M,
-        basis=(f"Без манёвра сближение {found.distance_m:.1f} м. Любой "
-               f"импульс |Δv| ≤ {LATE_LIMITS.dv_max_mps} м/с в окне "
-               f"[{LATE_LIMITS.t_earliest_s:.0f}, "
-               f"{LATE_LIMITS.t_latest_s:.0f}] с смещает спутник в момент "
-               f"исходного TCA не более чем на {bound_m} м. Граница "
-               f"посчитана с J2, атмосферой, Луной и Солнцем: матрица "
-               f"перехода Φ_rv численно в узлах окна с шагом "
-               f"{PERTURBED_BOUND_STEP_S:.0f} с, σ_max = "
-               f"{bound.max_sigma_s:.1f} с (максимум по всем "
-               f"направлениям), между узлами + наибольшая норма разности "
-               f"Φ_rv соседних узлов {bound.lipschitz_s:.1f} с, "
-               f"нелинейность ×2 ({bound.nonlinear_m:.2e} м); для "
-               f"сравнения в задаче двух тел {two_body.bound_m:.1f} м. "
-               f"Значит, дистанция в этот момент ≤ "
-               f"{found.distance_m:.0f} + {bound_m} < {_required_m():.0f} "
-               f"м: безопасного манёвра в заданных пределах нет — для "
-               f"любой сетки кандидатов."),
+        basis=("Поиск OG-04 не нашёл манёвр, выдерживающий порог с запасом. "
+               "Оценка смещения в исходный TCA основана на расчётах в "
+               "полной модели сил в моменты от 0 до 300 с с шагом 10 с. "
+               "Запас между узлами и по нелинейной части эмпирический."),
         shift_bound_m=float(bound_m))
     return Built(scenario, expected, minima, bound=bound,
                  two_body_bound=two_body)
@@ -755,26 +744,46 @@ def _path(built: Built) -> pathlib.Path:
     return OUT_DIR / f"{built.scenario.name}.json"
 
 
-def _close(stored: Any, fresh: Any) -> bool:
-    """Рекурсивное сравнение JSON-данных: числа — с допуском.
+def _first_difference(stored: Any, fresh: Any, field: str = "") -> str:
+    """Находит первое расхождение в JSON с путём до поля.
 
     Args:
         stored: Данные из файла.
         fresh: Только что построенные данные.
+        field: Путь до сравниваемого значения.
 
     Returns:
-        True, если данные совпадают.
+        Описание расхождения или пустая строка при совпадении.
     """
     if isinstance(stored, dict) and isinstance(fresh, dict):
-        return (stored.keys() == fresh.keys()
-                and all(_close(stored[k], fresh[k]) for k in stored))
-    if isinstance(stored, list) and isinstance(fresh, list):
-        return (len(stored) == len(fresh)
-                and all(_close(a, b) for a, b in zip(stored, fresh)))
-    if (isinstance(stored, float) and isinstance(fresh, float)):
-        return math.isclose(stored, fresh, rel_tol=CHECK_REL_TOL,
-                            abs_tol=CHECK_ABS_TOL)
-    return stored == fresh
+        if stored.keys() != fresh.keys():
+            return f"{field or 'JSON'}: отличаются ключи"
+        children = ((stored[key], fresh[key], f"{field}.{key}".lstrip("."))
+                    for key in stored)
+    elif isinstance(stored, list) and isinstance(fresh, list):
+        if len(stored) != len(fresh):
+            return f"{field}: отличаются длины списков"
+        children = ((old, new, f"{field}[{index}]")
+                    for index, (old, new) in enumerate(zip(stored, fresh)))
+    elif isinstance(stored, float) and isinstance(fresh, float):
+        tolerance = CHECK_ABS_TOL
+        if ".state0[" in field:
+            component = int(field.rsplit("[", 1)[1][:-1])
+            tolerance = (CHECK_POSITION_TOL_M if component < 3
+                         else CHECK_VELOCITY_TOL_MPS)
+        if math.isclose(stored, fresh, rel_tol=CHECK_REL_TOL,
+                        abs_tol=tolerance):
+            return ""
+        return (f"{field}: {stored:.16g} != {fresh:.16g} "
+                f"(разность {abs(stored - fresh):.3g})")
+    else:
+        return "" if stored == fresh else f"{field}: {stored!r} != {fresh!r}"
+
+    for old, new, path in children:
+        difference = _first_difference(old, new, path)
+        if difference:
+            return difference
+    return ""
 
 
 def check(items: list[Built]) -> list[str]:
@@ -795,8 +804,9 @@ def check(items: list[Built]) -> list[str]:
         stored = scenarios.scenario_to_dict(
             *scenarios.load_scenario_file(path))
         fresh = scenarios.scenario_to_dict(built.scenario, built.expected)
-        if not _close(stored, fresh):
-            problems.append(f"{path.name}: отличается от генератора")
+        difference = _first_difference(stored, fresh)
+        if difference:
+            problems.append(f"{path.name}: {difference}")
     return problems
 
 
@@ -843,7 +853,7 @@ def _describe(built: Built) -> list[str]:
     if built.bound is not None:
         bound = built.bound
         lines.append(
-            f"   граница смещения {bound.bound_m:.2f} м (σ_max="
+            f"   оценка смещения {bound.bound_m:.2f} м (σ_max="
             f"{bound.max_sigma_s:.1f} с, Δσ={bound.lipschitz_s:.3f} с, "
             f"нелинейность {bound.nonlinear_m:.2e} м, точный максимум "
             f"{bound.max_actual_shift_m:.2f} м; полная модель сил); "
