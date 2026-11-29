@@ -57,9 +57,6 @@ _COEFFICIENTS = (
 )
 _DEGREE = np.array([item[0] for item in _COEFFICIENTS])
 _ORDER = np.array([item[1] for item in _COEFFICIENTS])
-_EARTH_RATE_RADPS = 7.29211514670698e-5
-_EGM96_MU = 3.986004415e14
-_EGM96_RADIUS_M = 6_378_136.3
 
 
 def _polynomials() -> tuple[np.ndarray, np.ndarray]:
@@ -132,8 +129,8 @@ def _earth_fixed_acceleration(r_m: models.Array) -> models.Array:
         -azimuth_gradient.imag,
         (slopes * powers[_ORDER]).real,
     ])
-    scale = (_EGM96_MU / radius**2
-             * (_EGM96_RADIUS_M / radius) ** _DEGREE)
+    scale = (constants.EGM96_MU_M3_S2 / radius**2
+             * (constants.EGM96_REFERENCE_RADIUS_M / radius) ** _DEGREE)
     radial = (direction @ gradient + (_DEGREE + 1) * values) @ scale
     return gradient @ scale - radial * direction
 
@@ -155,7 +152,7 @@ def accel_egm96(
     """
     del v_mps
     inertial, angle0 = _frame(ctx.epoch)
-    angle = angle0 + _EARTH_RATE_RADPS * t_s
+    angle = angle0 + constants.ERA_RATE_RADPS * t_s
     cos_angle, sin_angle = np.cos(angle), np.sin(angle)
     rotation = np.array([
         [cos_angle, sin_angle, 0],
@@ -163,7 +160,7 @@ def accel_egm96(
         [0, 0, 1],
     ]) @ inertial
     # propagate уже добавил центральный член с константой WGS84.
-    central_delta = ((constants.MU_EARTH_M3_S2 - _EGM96_MU) * r_m
+    central_delta = ((constants.MU_EARTH_M3_S2 - constants.EGM96_MU_M3_S2) * r_m
                      / np.linalg.norm(r_m)**3)
     return rotation.T @ _earth_fixed_acceleration(rotation @ r_m) + (
         central_delta

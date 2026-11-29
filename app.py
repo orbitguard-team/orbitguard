@@ -900,8 +900,8 @@ def settings(scenario: models.Scenario) -> tuple[dict, bool]:
         st.caption(
             "Центральная гравитация учитывается всегда. Атмосфера — "
             "статическая модель Vallado, Луна и Солнце — формулы низкой "
-            "точности. Сценарии построены без возмущений, поэтому с ними "
-            "сближение может сместиться или исчезнуть."
+            "точности. Сценарии построены со всеми четырьмя силами, "
+            "поэтому без них сближение может сместиться или исчезнуть."
         )
     return {
         "safe_distance_m": threshold, "horizon_s": horizon,
@@ -962,4 +962,6 @@ if __name__ == "__main__":
     st.navigation([
         st.Page(main, title="Анализ пары", default=True),
         st.Page("views/extra_features.py", title="Доп. функции"),
+        st.Page("views/debris_clusters.py", title="Скопления обломков"),
+        st.Page("views/breakup_forecast.py", title="Прогноз разрушения"),
     ]).run()

@@ -109,15 +109,15 @@ def test_settings_clear_old_result_and_report_errors(app):
     app.button[0].click().run()
     assert len(app.get("plotly_chart")) == 3
     j2 = app.checkbox(key="safe_flyby-j2")
-    assert j2.value is False
-    j2.check().run()
+    assert j2.value is True
+    j2.uncheck().run()
     assert "run" not in app.session_state
     assert not app.get("download_button")
     app.button[0].click().run()
     assert not app.error
-    assert app.session_state["run"].result.forces.j2
+    assert not app.session_state["run"].result.forces.j2
     assert len(app.get("plotly_chart")) == 3
-    app.checkbox(key="safe_flyby-j2").uncheck()
+    app.checkbox(key="safe_flyby-j2").check()
     app.number_input(key="safe_flyby-budget").set_value(-1)
     app.button[0].click().run()
     assert "Проверьте настройки" in app.error[0].value

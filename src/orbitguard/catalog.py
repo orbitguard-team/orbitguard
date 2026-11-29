@@ -141,6 +141,7 @@ class NeighborRow:
     """Строка таблицы «сосед → минимум до/после», дистанции точные, м.
 
     None означает, что скрининг не нашёл этот объект ближе радиуса.
+    index — индекс объекта в каталоге.
     """
 
     name: str
@@ -148,6 +149,7 @@ class NeighborRow:
     band_km: tuple[float, float]
     before: models.Approach | None
     after: models.Approach | None
+    index: int = -1
 
 
 @dataclasses.dataclass(frozen=True)
@@ -574,6 +576,7 @@ def select_maneuver(  # pylint: disable=too-many-locals,too-many-statements
                 (float(band[0]), float(band[1])),
                 before[index].closest if index in before else None,
                 after[index].closest if after and index in after else None,
+                index,
             ))
         return tuple(table)
 
@@ -600,7 +603,7 @@ def select_maneuver(  # pylint: disable=too-many-locals,too-many-statements
             reason = ""
             if not limits.t_earliest_s <= impulse.t_s <= limits.t_latest_s:
                 reason = "Время импульса вне окна манёвра"
-            elif impulse.dv_mps > limits.dv_max_mps:
+            elif limits.exceeds_dv(impulse.dv_mps):
                 reason = "Превышен предел Δv"
             else:
                 try:
