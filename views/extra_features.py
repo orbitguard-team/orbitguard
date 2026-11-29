@@ -6,6 +6,7 @@
 import json
 import math
 from pathlib import Path
+from typing import Any
 
 import plotly.graph_objects as go
 import streamlit as st
@@ -235,7 +236,7 @@ def _pc(value: float) -> str:
     return f"{value:.2e}"
 
 
-def _risk_metric(column, title: str, item: risk.Risk) -> None:
+def _risk_metric(column: Any, title: str, item: risk.Risk) -> None:
     """Pc, её ошибка и риск нарушения порога.
 
     Args:
