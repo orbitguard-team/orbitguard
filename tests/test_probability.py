@@ -190,6 +190,7 @@ def test_uncertainty_validation():
         probability.Uncertainty(samples=0)
     with pytest.raises(ValueError):
         probability.Uncertainty(samples=1.5e5)
+    assert probability.Uncertainty(samples=np.int64(1000)).samples == 1000
 
 
 def test_assess_before_and_after_maneuver(base):

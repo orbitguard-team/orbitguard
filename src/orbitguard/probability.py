@@ -38,6 +38,7 @@ Pc около порога 1e-4 прямым подсчётом попадани
 
 import dataclasses
 import math
+import numbers
 from collections.abc import Sequence
 from typing import Any
 
@@ -105,8 +106,8 @@ class Uncertainty:  # pylint: disable=too-many-instance-attributes
         models.finite(self.hard_body_m, "hard_body_m")
         if self.hard_body_m == 0:
             raise ValueError("hard_body_m должен быть положительным")
-        if (not isinstance(self.samples, int) or isinstance(self.samples, bool)
-                or self.samples < 1):
+        if (not isinstance(self.samples, numbers.Integral)
+                or isinstance(self.samples, bool) or self.samples < 1):
             raise ValueError("samples: нужно целое число не меньше 1")
 
 
