@@ -145,7 +145,7 @@ def search_maneuver(
                 impulse, False, None, "Время импульса вне окна манёвра"
             ))
             continue
-        if impulse.dv_mps > limits.dv_max_mps:
+        if limits.exceeds_dv(impulse.dv_mps):
             journal.append(models.CandidateResult(
                 impulse, False, None, "Превышен предел Δv"
             ))
