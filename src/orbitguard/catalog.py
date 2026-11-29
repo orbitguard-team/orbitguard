@@ -39,6 +39,7 @@ import numpy as np
 from . import models
 from .conjunction import find_closest_approach
 from .constants import EARTH_RADIUS_M, MU_EARTH_M3_S2
+from .group_screen import envelopes
 from .maneuver import build_rtn_candidates
 from .propagation import propagate
 from .scenarios import load_scenario
@@ -174,6 +175,8 @@ class Stats:
     after_altitude: int
     flagged: int
     screen_radius_m: float
+    groups: int = 0
+    group_skipped_pairs: int = 0
 
 
 @dataclasses.dataclass(frozen=True)
@@ -348,6 +351,7 @@ def grid_candidates(
 
 def screen(catalog: Catalog, tracks: np.ndarray, times_s: np.ndarray,
            radius_m: float, *, chunk: int = CHUNK,
+           dbscan_eps_km: float | None = None,
            ) -> tuple[list[dict[int, float]], Stats,
                       list[dict[int, list[tuple[float, float]]]]]:
     """Один проход по каталогу для всех траекторий спутника.
@@ -358,6 +362,7 @@ def screen(catalog: Catalog, tracks: np.ndarray, times_s: np.ndarray,
         times_s: (T,) равномерная сетка, с.
         radius_m: Радиус скрининга, м.
         chunk: Объектов в чанке.
+        dbscan_eps_km: Радиус соседства DBSCAN в км; None отключает группы.
 
     Returns:
         Для каждой траектории {индекс объекта: оценка минимума, м},
@@ -380,6 +385,7 @@ def screen(catalog: Catalog, tracks: np.ndarray, times_s: np.ndarray,
         {} for _ in tracks]
     whole = [(float(times_s[0]), float(times_s[-1]))]
     total, open_orbits, kept = len(catalog.ids), 0, 0
+    group_count, skipped_pairs = 0, 0
     for start in range(0, total, chunk):
         states = np.asarray(catalog.states[start:start + chunk],
                             dtype=float)
@@ -397,17 +403,34 @@ def screen(catalog: Catalog, tracks: np.ndarray, times_s: np.ndarray,
         if not index.size:
             continue
         objects = kepler_states(states[index], times_s)
+        groups = []
+        if dbscan_eps_km is not None:
+            debris = np.flatnonzero(catalog.kinds[start + index] == 0)
+            groups = envelopes(objects, debris, dbscan_eps_km, step / 2)
+            group_count += len(groups)
         for k, track in enumerate(tracks):
-            nodes = node_minima(objects - track[None], step)
+            subset, checked = index, objects
+            if groups:
+                active = np.ones(index.size, dtype=bool)
+                for group in groups:
+                    if group.separated(track, step / 2, radius_m):
+                        active[group.members] = False
+                        skipped_pairs += len(group.members)
+                if not active.any():
+                    continue
+                if not active.all():
+                    subset, checked = index[active], objects[active]
+            nodes = node_minima(checked - track[None], step)
             minima = nodes.min(axis=1)
             for local in np.flatnonzero(minima < radius_m):
-                key = start + int(index[local])
+                key = start + int(subset[local])
                 flagged[k][key] = float(minima[local])
                 windows[k][key] = _windows(times_s, nodes[local] < radius_m,
                                            step)
     union = set().union(*flagged)
-    return (flagged, Stats(total, open_orbits, kept, len(union), radius_m),
-            windows)
+    stats = Stats(total, open_orbits, kept, len(union), radius_m,
+                  group_count, skipped_pairs)
+    return flagged, stats, windows
 
 
 def two_stage_times(limits: models.ManeuverLimits,
@@ -472,6 +495,7 @@ def select_maneuver(  # pylint: disable=too-many-locals,too-many-statements
     *,
     candidates: Sequence[models.Impulse] | None = None,
     chunk: int = CHUNK,
+    dbscan_eps_km: float | None = None,
 ) -> FleetResult:
     """Скрининг каталога и выбор манёвра без новых опасных сближений.
 
@@ -485,6 +509,7 @@ def select_maneuver(  # pylint: disable=too-many-locals,too-many-statements
         catalog: Спутник, пороги и объекты каталога.
         candidates: Импульсы ECI; если заданы, проверяются только они.
         chunk: Объектов в чанке скрининга.
+        dbscan_eps_km: Радиус группировки обломков, км, или None.
 
     Returns:
         Статус, выбранный импульс, таблица соседей и журнал кандидатов.
@@ -529,7 +554,7 @@ def select_maneuver(  # pylint: disable=too-many-locals,too-many-statements
         """
         tracks = np.array([[sat.state_at(t) for t in times] for sat in sats])
         _, stats, windows = screen(catalog, tracks, times, radius,
-                                   chunk=chunk)
+                                   chunk=chunk, dbscan_eps_km=dbscan_eps_km)
         out = []
         for sat, spans in zip(sats, windows):
             found = {}

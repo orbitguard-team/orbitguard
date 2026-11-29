@@ -12,6 +12,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from orbitguard import catalog as fleet
+from orbitguard.group_demo import with_demo_groups
 from orbitguard import models
 from orbitguard import probability as risk
 
@@ -376,6 +377,9 @@ def show_catalog() -> None:
     except (ValueError, OSError, KeyError) as exc:
         st.error(f"Не удалось загрузить каталог: {exc}")
         return
+    grouped_demo = st.checkbox("Добавить две группы в демо-каталог")
+    if grouped_demo:
+        cat = with_demo_groups(cat)
     base = cat.base
     threshold = base.safe_distance_m
     st.caption(
@@ -383,18 +387,35 @@ def show_catalog() -> None:
         f"данные) · порог {_num(threshold)} м · горизонт "
         f"{base.horizon_s / 3600:g} ч"
     )
+    use_dbscan = st.checkbox("Использовать DBSCAN при подборе манёвра")
+    eps = st.number_input(
+        "Радиус группировки, км", min_value=10, max_value=5000,
+        value=600, step=100,
+        help="Радиус соседства DBSCAN. В группе минимум три обломка.",
+    ) if use_dbscan else None
+    configuration = (grouped_demo, eps)
     if st.button("Проверить каталог и подобрать манёвр", type="primary"):
         with st.spinner("Отсев по высоте, быстрая проверка и перебор "
                         "манёвров…"):
-            st.session_state["fleet"] = fleet.select_maneuver(cat)
+            st.session_state["fleet"] = fleet.select_maneuver(
+                cat, dbscan_eps_km=eps,
+            )
+            st.session_state["fleet_dbscan"] = configuration
         st.session_state.pop("risk", None)
     result = st.session_state.get("fleet")
-    if result is None:
+    if result is None or st.session_state.get("fleet_dbscan") != configuration:
         return
 
     radius = result.stats.screen_radius_m if result.stats else 0.0
     if result.stats is not None:
         _funnel(result.stats, len(result.threats))
+        if use_dbscan:
+            st.caption(
+                "DBSCAN на траектории без манёвра: "
+                f"{result.stats.groups} групп, "
+                f"{result.stats.group_skipped_pairs} объектов отсеяно "
+                "оболочками до индивидуального скрининга."
+            )
     _decision(result, threshold)
     _stages(result)
 
