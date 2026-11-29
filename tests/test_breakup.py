@@ -159,7 +159,7 @@ def test_first_encounter_respects_horizon(
     monkeypatch, distance_m, speed_mps, expected,
 ):
     """Крайние полушаги не считают вход до начала и после конца."""
-    def linear_tracks(states, times):
+    def linear_tracks(states: np.ndarray, times: np.ndarray) -> np.ndarray:
         """Прямолинейное движение без погрешности пропагатора.
 
         Args:
