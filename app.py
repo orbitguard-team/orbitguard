@@ -961,4 +961,5 @@ if __name__ == "__main__":
     st.navigation([
         st.Page(main, title="Анализ пары", default=True),
         st.Page("views/extra_features.py", title="Доп. функции"),
+        st.Page("views/debris_clusters.py", title="Скопления обломков"),
     ]).run()
