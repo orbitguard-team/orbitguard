@@ -950,8 +950,6 @@ def main() -> None:
         return
 
     with st.sidebar:
-        if st.button("Что такое OrbitGuard?"):
-            welcome()
         selected = st.selectbox(
             "Сценарий", paths, on_change=clear_run,
             format_func=lambda path: SCENARIO_LABELS.get(path.stem, path.stem),
@@ -962,6 +960,9 @@ def main() -> None:
             st.error(f"Не удалось загрузить сценарий: {exc}")
             return
         values, submitted = settings(scenario)
+        st.divider()
+        if st.button("Что такое OrbitGuard?"):
+            welcome()
 
     if scenario.synthetic:
         st.info(

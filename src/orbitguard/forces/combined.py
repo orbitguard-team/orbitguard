@@ -1,11 +1,12 @@
 """Правая часть ОДУ одной функцией на скалярах math.
 
-Те же формулы, что в accel_central, gravity, drag, third_body и
-ephemeris, но без мелких массивов NumPy и повторных пересчётов эпохи:
-функция вызывается миллионы раз за расчёт, и накладные расходы NumPy на
-векторах из трёх чисел были основной частью времени RK45. Результат
-совпадает с поэлементной суммой сил до ошибок округления (~1e-16
-относительных), это проверяет tests/test_combined_rhs.py.
+Те же формулы, что в accel_central, gravity, drag и third_body
+(положения Луны и Солнца — ephemeris.moon_eci_m и sun_eci_m), но без
+мелких массивов NumPy и повторных пересчётов эпохи: функция вызывается
+миллионы раз за расчёт, и накладные расходы NumPy на векторах из трёх
+чисел были основной частью времени RK45. Результат совпадает с суммой
+отдельных сил до ошибок округления, это проверяет
+tests/test_combined_rhs.py.
 """
 
 import datetime
@@ -14,109 +15,13 @@ from collections.abc import Callable
 
 import numpy as np
 
-from orbitguard import atmosphere, constants, models
+from orbitguard import atmosphere, constants, ephemeris, models
 from orbitguard.forces import drag
 
-_ARCSEC_RAD = math.pi / (180.0 * 3600.0)
-_DEG_RAD = math.pi / 180.0
-_METERS_PER_KM = 1000.0
-_J2000_UTC = datetime.datetime(2000, 1, 1, 12, tzinfo=datetime.timezone.utc)
 _SECONDS_PER_CENTURY = (constants.SECONDS_PER_DAY_S
                         * constants.DAYS_PER_JULIAN_CENTURY)
-_COS_EPS = math.cos(constants.OBLIQUITY_J2000_RAD)
-_SIN_EPS = math.sin(constants.OBLIQUITY_J2000_RAD)
 _J2_COEFF = (-1.5 * constants.J2_EARTH * constants.MU_EARTH_M3_S2
              * constants.J2_REFERENCE_RADIUS_M**2)
-
-
-def _ecliptic_to_eci(lon: float, lat: float,
-                     distance_m: float) -> tuple[float, float, float]:
-    """Эклиптические координаты J2000 в ECI-J2000, как в ephemeris.
-
-    Args:
-        lon: Эклиптическая долгота, рад.
-        lat: Эклиптическая широта, рад.
-        distance_m: Расстояние, м.
-
-    Returns:
-        Положение (x, y, z), м.
-    """
-    cos_lat = math.cos(lat)
-    x_m = distance_m * (cos_lat * math.cos(lon))
-    y_m = distance_m * (cos_lat * math.sin(lon))
-    z_m = distance_m * math.sin(lat)
-    return (x_m, _COS_EPS * y_m - _SIN_EPS * z_m,
-            _SIN_EPS * y_m + _COS_EPS * z_m)
-
-
-def sun_eci_m(centuries: float) -> tuple[float, float, float]:
-    """Положение Солнца по формулам ephemeris.sun_position_eci_m.
-
-    Args:
-        centuries: Юлианские столетия TT от J2000.0.
-
-    Returns:
-        Положение (x, y, z), м.
-    """
-    anomaly = (357.5256 + 35999.049 * centuries) * _DEG_RAD
-    perigee = (282.9400 + 0.3239 * centuries) * _DEG_RAD
-    lon = (perigee + anomaly + (6892.0 * math.sin(anomaly)
-                                + 72.0 * math.sin(2.0 * anomaly))
-           * _ARCSEC_RAD)
-    distance_m = (149.619 - 2.499 * math.cos(anomaly)
-                  - 0.021 * math.cos(2.0 * anomaly)) * 1e9
-    return _ecliptic_to_eci(lon, 0.0, distance_m)
-
-
-def moon_eci_m(centuries: float) -> tuple[float, float, float]:
-    """Положение Луны по формулам ephemeris.moon_position_eci_m.
-
-    Args:
-        centuries: Юлианские столетия TT от J2000.0.
-
-    Returns:
-        Положение (x, y, z), м.
-    """
-    sin, cos = math.sin, math.cos
-    mean_lon = (218.31617 + 481267.88088 * centuries
-                - 1.3972 * centuries) * _DEG_RAD
-    l_moon = (134.96292 + 477198.86753 * centuries) * _DEG_RAD
-    l_sun = (357.52543 + 35999.04944 * centuries) * _DEG_RAD
-    arg_lat = (93.27283 + 483202.01873 * centuries) * _DEG_RAD
-    elong = (297.85027 + 445267.11135 * centuries) * _DEG_RAD
-    lon = mean_lon + _ARCSEC_RAD * (
-        22640 * sin(l_moon) + 769 * sin(2 * l_moon)
-        - 4586 * sin(l_moon - 2 * elong) + 2370 * sin(2 * elong)
-        - 668 * sin(l_sun) - 412 * sin(2 * arg_lat)
-        - 212 * sin(2 * l_moon - 2 * elong)
-        - 206 * sin(l_moon + l_sun - 2 * elong)
-        + 192 * sin(l_moon + 2 * elong)
-        - 165 * sin(l_sun - 2 * elong)
-        + 148 * sin(l_moon - l_sun) - 125 * sin(elong)
-        - 110 * sin(l_moon + l_sun)
-        - 55 * sin(2 * arg_lat - 2 * elong)
-    )
-    lat = _ARCSEC_RAD * (
-        18520 * sin(arg_lat + lon - mean_lon
-                    + _ARCSEC_RAD * (412 * sin(2 * arg_lat)
-                                     + 541 * sin(l_sun)))
-        - 526 * sin(arg_lat - 2 * elong)
-        + 44 * sin(l_moon + arg_lat - 2 * elong)
-        - 31 * sin(-l_moon + arg_lat - 2 * elong)
-        - 25 * sin(-2 * l_moon + arg_lat)
-        - 23 * sin(l_sun + arg_lat - 2 * elong)
-        + 21 * sin(-l_moon + arg_lat)
-        + 11 * sin(-l_sun + arg_lat - 2 * elong)
-    )
-    distance_m = _METERS_PER_KM * (
-        385000 - 20905 * cos(l_moon)
-        - 3699 * cos(2 * elong - l_moon) - 2956 * cos(2 * elong)
-        - 570 * cos(2 * l_moon) + 246 * cos(2 * l_moon - 2 * elong)
-        - 205 * cos(l_sun - 2 * elong)
-        - 171 * cos(l_moon + 2 * elong)
-        - 152 * cos(l_moon + l_sun - 2 * elong)
-    )
-    return _ecliptic_to_eci(lon, lat, distance_m)
 
 
 def _tidal(x_m: float, y_m: float, z_m: float,
@@ -165,7 +70,7 @@ def make_rhs(epoch: datetime.datetime, obj: models.SpaceObject,
     density_scale = forces.density_scale
     # Берётся из drag, чтобы тесты могли отключить вращение атмосферы.
     spin = float(drag._EARTH_SPIN_RADPS[2])  # pylint: disable=protected-access
-    epoch_offset_s = (epoch - _J2000_UTC).total_seconds()
+    epoch_offset_s = (epoch - ephemeris.J2000_UTC).total_seconds()
     mu_earth = constants.MU_EARTH_M3_S2
 
     def rhs(t_s: float, state: np.ndarray) -> np.ndarray:
@@ -210,8 +115,8 @@ def make_rhs(epoch: datetime.datetime, obj: models.SpaceObject,
             centuries = ((epoch_offset_s + float(t_s))
                          + constants.TT_MINUS_UTC_S) / _SECONDS_PER_CENTURY
             for enabled, body, mu_body in (
-                    (use_moon, moon_eci_m, constants.MU_MOON_M3_S2),
-                    (use_sun, sun_eci_m, constants.MU_SUN_M3_S2)):
+                    (use_moon, ephemeris.moon_eci_m, constants.MU_MOON_M3_S2),
+                    (use_sun, ephemeris.sun_eci_m, constants.MU_SUN_M3_S2)):
                 if enabled:
                     tx, ty, tz = _tidal(x_m, y_m, z_m, body(centuries),
                                         mu_body)
