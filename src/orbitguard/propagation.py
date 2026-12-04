@@ -8,15 +8,7 @@ import numpy as np
 from scipy import integrate
 
 from orbitguard import constants, models
-from orbitguard.forces import drag, gravity, third_body
-
-# Возмущения ForceModel в порядке суммирования; центральное поле — всегда.
-_PERTURBATIONS = (
-    ("j2", gravity.accel_j2),
-    ("drag", drag.accel_drag),
-    ("moon", third_body.accel_moon),
-    ("sun", third_body.accel_sun),
-)
+from orbitguard.forces import combined
 
 
 def accel_central(
@@ -137,11 +129,8 @@ def propagate(
     models.finite(end_s, "end_s")
     if start_s != 0 or end_s <= start_s:
         raise ValueError("t_span_s must be (0, T) with T > 0")
-    perturbations = tuple(accel for name, accel in _PERTURBATIONS
-                          if getattr(forces, name))
-    if forces.drag:
-        # Ошибка ввода видна сразу, а не на первом шаге интегратора.
-        drag.ballistic_m2pkg(obj)
+    # Сумма сил на скалярах; проверяет параметры сопротивления сразу.
+    rhs = combined.make_rhs(epoch, obj, forces)
     burns = tuple(impulses)
     if len(burns) > 1:
         raise ValueError("MVP supports at most one impulse")
@@ -149,24 +138,7 @@ def propagate(
     if burn is not None and not start_s <= burn.t_s <= end_s:
         raise ValueError("Impulse outside integration interval")
 
-    context = models.ForceContext(epoch, obj, forces)
     floor_m = constants.EARTH_RADIUS_M + constants.MIN_ALTITUDE_M
-
-    def rhs(t_s, state):
-        """Правая часть ОДУ.
-
-        Args:
-            t_s (float): Время от epoch, с.
-            state (np.ndarray): Состояние (6,) в м и м/с.
-
-        Returns:
-            np.ndarray: Производная состояния (6,).
-        """
-        r_m, v_mps = state[:3], state[3:]
-        accel_mps2 = accel_central(t_s, r_m, v_mps, context)
-        for accel in perturbations:
-            accel_mps2 = accel_mps2 + accel(t_s, r_m, v_mps, context)
-        return np.concatenate((v_mps, accel_mps2))
 
     def altitude_boundary(t_s, state):
         """Событие пересечения нижней границы высоты.

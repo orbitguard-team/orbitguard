@@ -45,6 +45,68 @@ INTRO = """
 """
 
 
+def _catalog_stamp() -> float:
+    """Время изменения файлов каталога: ключ кеша, сбрасывается при сборке.
+
+    Returns:
+        Наибольшее mtime файлов каталога или 0, если папки нет.
+    """
+    try:
+        return max(path.stat().st_mtime for path in CATALOG_PATH.iterdir())
+    except (OSError, ValueError):
+        return 0.0
+
+
+@st.cache_resource(show_spinner=False)
+def _load(stamp: float) -> fleet.Catalog:
+    """Каталог, общий для всех посетителей.
+
+    Args:
+        stamp: Ключ версии каталога.
+
+    Returns:
+        Загруженный каталог.
+    """
+    del stamp
+    return fleet.load_catalog(CATALOG_PATH)
+
+
+@st.cache_resource(show_spinner=False, max_entries=2)
+def _select(stamp: float) -> fleet.FleetResult:
+    """Подбор манёвра по каталогу; считается один раз на версию каталога.
+
+    Расчёт детерминирован, поэтому повторное нажатие и другие посетители
+    получают тот же результат сразу.
+
+    Args:
+        stamp: Ключ версии каталога.
+
+    Returns:
+        Результат select_maneuver.
+    """
+    return fleet.select_maneuver(_load(stamp))
+
+
+@st.cache_resource(show_spinner=False, max_entries=32)
+def _assess(stamp: float, sigma_m: float, at_epoch: bool, hard_body_m: float,
+            samples: int) -> risk.RiskReport:
+    """Оценка Pc; генератор с фиксированным зерном, результат повторяем.
+
+    Args:
+        stamp: Ключ версии каталога.
+        sigma_m: Ошибка положения 1σ по каждой оси, м.
+        at_epoch: Ошибка задана на начало расчёта.
+        hard_body_m: Сумма размеров объектов, м.
+        samples: Число испытаний.
+
+    Returns:
+        Результат risk.assess.
+    """
+    unc = risk.Uncertainty((sigma_m,) * 3, (sigma_m,) * 3, at_epoch=at_epoch,
+                           hard_body_m=hard_body_m, samples=samples)
+    return risk.assess(_load(stamp), _select(stamp), unc)
+
+
 def _num(value: float) -> str:
     """Целое число с пробелами между тысячами.
 
@@ -302,12 +364,12 @@ def _alternative(report: risk.RiskReport) -> None:
                    f"вариантов не даёт Pc < {limit:g} с запасом.")
 
 
-def _risk_section(cat: fleet.Catalog, result: fleet.FleetResult) -> None:
+def _risk_section(cat: fleet.Catalog, stamp: float) -> None:
     """Оценка Pc методом Монте-Карло для угроз и выбранного манёвра.
 
     Args:
         cat: Каталог.
-        result: Результат select_maneuver.
+        stamp: Ключ версии каталога для кеша.
     """
     st.subheader("Вероятность столкновения (Монте-Карло)")
     with st.expander("Что здесь считается"):
@@ -324,12 +386,10 @@ def _risk_section(cat: fleet.Catalog, result: fleet.FleetResult) -> None:
     samples = st.select_slider("Число испытаний", SAMPLE_CHOICES,
                                value=200_000, format_func=_num)
     if st.button("Оценить вероятность столкновения"):
-        unc = risk.Uncertainty((float(sigma),) * 3, (float(sigma),) * 3,
-                               at_epoch=at_epoch, hard_body_m=hard_body,
-                               samples=samples)
         with st.spinner("Испытания Монте-Карло…"):
             try:
-                st.session_state["risk"] = risk.assess(cat, result, unc)
+                st.session_state["risk"] = _assess(
+                    stamp, float(sigma), at_epoch, float(hard_body), samples)
             except models.PropagationError as exc:
                 st.error(f"Сбой распространения: {exc}")
                 return
@@ -371,8 +431,9 @@ def show_catalog() -> None:
     st.title("Доп. функции: проверка по всему каталогу")
     with st.expander("Как это работает", expanded=True):
         st.markdown(INTRO)
+    stamp = _catalog_stamp()
     try:
-        cat = fleet.load_catalog(CATALOG_PATH)
+        cat = _load(stamp)
     except (ValueError, OSError, KeyError) as exc:
         st.error(f"Не удалось загрузить каталог: {exc}")
         return
@@ -386,7 +447,7 @@ def show_catalog() -> None:
     if st.button("Проверить каталог и подобрать манёвр", type="primary"):
         with st.spinner("Отсев по высоте, быстрая проверка и перебор "
                         "манёвров…"):
-            st.session_state["fleet"] = fleet.select_maneuver(cat)
+            st.session_state["fleet"] = _select(stamp)
         st.session_state.pop("risk", None)
     result = st.session_state.get("fleet")
     if result is None:
@@ -442,7 +503,7 @@ def show_catalog() -> None:
         file_name=f"{cat.name}-result.json", mime="application/json",
     )
     if result.status is not models.Status.PROPAGATION_FAILED:
-        _risk_section(cat, result)
+        _risk_section(cat, stamp)
 
 
 show_catalog()
