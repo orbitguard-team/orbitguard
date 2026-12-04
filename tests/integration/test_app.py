@@ -25,7 +25,23 @@ def app():
     pytest.importorskip("plotly")
     streamlit_testing = pytest.importorskip("streamlit.testing.v1")
     test = streamlit_testing.AppTest.from_file(str(APP), default_timeout=90)
+    # Приветственное окно проверяется отдельно, здесь оно не мешает.
+    test.session_state["welcome_shown"] = True
     return test.run()
+
+
+def test_welcome_shown_once():
+    """Окно с описанием открывается при первом заходе, затем нет."""
+    pytest.importorskip("plotly")
+    streamlit_testing = pytest.importorskip("streamlit.testing.v1")
+    test = streamlit_testing.AppTest.from_file(str(APP), default_timeout=90)
+    test.run()
+    assert not test.exception
+    assert test.session_state["welcome_shown"]
+    assert any("Что делает OrbitGuard" in item.value for item in test.markdown)
+    test.run()
+    assert not any("Что делает OrbitGuard" in item.value
+                   for item in test.markdown)
 
 
 @pytest.mark.parametrize(

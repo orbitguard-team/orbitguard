@@ -1,5 +1,6 @@
 """Интерфейс расчёта сближений и импульсных манёвров OrbitGuard."""
 
+import json
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
@@ -15,6 +16,7 @@ from orbitguard.maneuver import build_rtn_candidates, search_maneuver
 from orbitguard.metrics import export_result_json, summarize
 from orbitguard.propagation import propagate
 from orbitguard.scenarios import load_scenario, scenario_paths
+from welcome import welcome
 
 
 SCENARIO_DIR = Path(__file__).resolve().parent / "scenarios"
@@ -153,6 +155,33 @@ def calculate(scenario: models.Scenario) -> Run:
         scenario, result, candidates, perf_counter() - start,
         debris, before, after, attempt_track,
     )
+
+
+@st.cache_resource(show_spinner=False, max_entries=64)
+def cached_calculate(path: str, stamp: float, values: str) -> Run:
+    """Расчёт, общий для всех посетителей при тех же настройках.
+
+    Расчёт детерминирован, поэтому повторный запуск с теми же входными
+    данными берёт готовый результат.
+
+    Args:
+        path: Файл сценария.
+        stamp: Время изменения файла: ключ кеша.
+        values: Настройки из боковой панели в JSON.
+
+    Returns:
+        Результат calculate.
+    """
+    del stamp
+    settings_ = json.loads(values)
+    scenario = load_scenario(Path(path))
+    scenario = replace(
+        scenario, safe_distance_m=settings_["safe_distance_m"],
+        horizon_s=settings_["horizon_s"],
+        limits=models.ManeuverLimits(*settings_["limits"]),
+        forces=replace(scenario.forces, **settings_["forces"]),
+    )
+    return calculate(scenario)
 
 
 def _add_path(
@@ -912,6 +941,9 @@ def main() -> None:
     """Запускает интерфейс Streamlit."""
     st.set_page_config(page_title="OrbitGuard", layout="wide")
     st.title("OrbitGuard")
+    if not st.session_state.get("welcome_shown"):
+        st.session_state["welcome_shown"] = True
+        welcome()
     paths = scenario_paths(SCENARIO_DIR)
     if not paths:
         st.error("В папке scenarios нет доступных сценариев.")
@@ -928,6 +960,9 @@ def main() -> None:
             st.error(f"Не удалось загрузить сценарий: {exc}")
             return
         values, submitted = settings(scenario)
+        st.divider()
+        if st.button("Что такое OrbitGuard?"):
+            welcome()
 
     if scenario.synthetic:
         st.info(
@@ -936,14 +971,11 @@ def main() -> None:
     if submitted:
         clear_run()
         try:
-            scenario = replace(
-                scenario, safe_distance_m=values["safe_distance_m"],
-                horizon_s=values["horizon_s"],
-                limits=models.ManeuverLimits(*values["limits"]),
-                forces=replace(scenario.forces, **values["forces"]),
-            )
             with st.spinner("Рассчитываем траектории и проверяем манёвры…"):
-                st.session_state["run"] = calculate(scenario)
+                st.session_state["run"] = cached_calculate(
+                    str(selected), selected.stat().st_mtime,
+                    json.dumps(values, sort_keys=True),
+                )
         except models.UnsupportedForceError as exc:
             st.error(f"Выбранная сила пока не поддерживается: {exc}")
         except ValueError as exc:
